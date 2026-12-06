@@ -1,0 +1,188 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Kernel 11：半块 Warp 分工双缓冲与自动调优脚本实战复盘 · 交互精学版 · SGEMM_CUDA</title>
+  <meta name="description" content="17,278.3 GFLOP/s（74.3% cuBLAS）：三阶段屏障墙、寄存器并集膨胀与调度器饥饿剖析" />
+  <link rel="stylesheet" href="../../assets/styles.css" />
+  <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/highlight.js@11.10.0/styles/github-dark.min.css" />
+  <script>
+    window.MathJax = {
+      tex: { inlineMath: [['$', '$'], ['\\(', '\\)']], displayMath: [['$$', '$$'], ['\\[', '\\]']], processEscapes: true, tags: 'ams' },
+      options: { skipHtmlTags: ['script', 'noscript', 'style', 'textarea', 'pre', 'code'] }
+    };
+  </script>
+  <script id="MathJax-script" async src="https://cdn.jsdelivr.net/npm/mathjax@3/es5/tex-mml-chtml.js"></script>
+</head>
+<body>
+  <div class="progress-bar" id="readProgress"></div>
+  <header class="site-header">
+    <div class="header-left">
+      <button type="button" class="menu-btn" id="menuToggle" aria-label="打开章节目录">☰</button>
+      <a class="brand" href="../index.html">SGEMM_CUDA<span>交互精学版</span></a>
+    </div>
+    <div class="header-right">
+      <nav class="version-switch" aria-label="切换阅读版本">
+        <a href="./" class="active">交互精学版</a>
+        <a href="../../k11-double-buffering/" class="">完整译文版</a>
+      </nav>
+      <a class="icon-btn" href="https://siboehm.com/articles/22/CUDA-MMM" target="_blank" rel="noopener">原著 Worklog ↗</a>
+      <a class="icon-btn" href="https://github.com/Seanium/sgemm-cuda-cn" target="_blank" rel="noopener" aria-label="GitHub 仓库" title="查看 GitHub 仓库">
+        <svg viewBox="0 0 16 16" width="16" height="16" fill="currentColor" aria-hidden="true"><path d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27.68 0 1.36.09 2 .27 1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.013 8.013 0 0016 8c0-4.42-3.58-8-8-8z"/></svg>
+      </a>
+      <button type="button" class="icon-btn" id="themeToggle">☾ 深色</button>
+    </div>
+  </header>
+  <div class="sidebar-backdrop" id="sidebarBackdrop" hidden></div>
+  <div class="page-shell">
+    <aside class="sidebar" id="sidebarNav" aria-label="全书章节导航"><div class="sidebar-group-title">基线与内存优化</div>
+<a class="nav-link" href="../index.html"><span class="nav-part">P0</span><span>总览与基准测试全景</span></a>
+<a class="nav-link" href="../k1-naive/"><span class="nav-part">P1</span><span>K1：朴素实现与理论下界</span></a>
+<a class="nav-link" href="../k2-coalescing/"><span class="nav-part">P2</span><span>K2：Global Memory 合并</span></a>
+<a class="nav-link" href="../k3-smem-blocking/"><span class="nav-part">P3</span><span>K3：共享内存分块缓存</span></a>
+<div class="sidebar-group-title">分块与向量化</div>
+<a class="nav-link" href="../k4-1d-blocktiling/"><span class="nav-part">P4</span><span>K4：1D Blocktiling</span></a>
+<a class="nav-link" href="../k5-2d-blocktiling/"><span class="nav-part">P5</span><span>K5：2D Blocktiling</span></a>
+<a class="nav-link" href="../k6-vectorize/"><span class="nav-part">P6</span><span>K6：float4 向量化与转置</span></a>
+<div class="sidebar-group-title">进阶调优与前沿</div>
+<a class="nav-link" href="../k7-bank-conflicts/"><span class="nav-part">P7</span><span>K7：Bank Conflict 线性化</span></a>
+<a class="nav-link" href="../k8-bank-extra-col/"><span class="nav-part">P8</span><span>K8：Extra-Col 列填充与脚本</span></a>
+<a class="nav-link" href="../k9-autotuning/"><span class="nav-part">P9</span><span>K9：模板化自动调优</span></a>
+<a class="nav-link" href="../k10-warptiling/"><span class="nav-part">P10</span><span>K10：Warptiling 三级分块</span></a>
+<a class="nav-link active" href="../k11-double-buffering/"><span class="nav-part">P11</span><span>K11：半块双缓冲与自动调优</span></a>
+<a class="nav-link" href="../k12-double-buffering-async/"><span class="nav-part">P12</span><span>K12：cp.async 与现代前沿</span></a></aside>
+    <main class="article-wrap">
+      <header class="chapter-header">
+        <div class="chapter-kicker">Part 11 · 交互精学版</div>
+        <h1 class="chapter-title">Kernel 11：半块 Warp 分工双缓冲与自动调优脚本实战复盘</h1>
+        <p class="chapter-subtitle">17,278.3 GFLOP/s（74.3% cuBLAS）：三阶段屏障墙、寄存器并集膨胀与调度器饥饿剖析</p>
+        <div class="chapter-meta">
+          <span>原著：<a href="https://github.com/siboehm/SGEMM_CUDA" target="_blank" rel="noopener">siboehm/SGEMM_CUDA ↗</a></span>
+          <span>·</span>
+          <a href="../../k11-double-buffering/">切换至完整译文版 →</a>
+        </div>
+      </header>
+      <article class="prose"><p>Kernel 10（Warptiling）已经把手写 CUDA SGEMM 推到了 <strong>21,779.3 GFLOP/s</strong>（RTX A6000 上 cuBLAS 的 <strong>93.7%</strong>）。从这里迈入深水区的第一站，是上游仓库中的 <strong><code>11_kernel_double_buffering.cuh</code></strong>——看似理所应当的“双缓冲重叠计算与访存”，为什么在 A6000 上反而暴跌 <strong>20.7%</strong>（降至 17,278.3 GFLOP/s）？</p>
+<p>本章从单缓冲屏障排空的硬件停顿模型出发，通过三阶段错相时间线与 GA102 子分区（Sub-core）调度器账本，定量解释 Kernel 11 与其自动调优脚本 <code>kernel_11_autotuner.sh</code> 背后的双杀机制。</p>
+<h2 id="为什么需要双缓冲单缓冲主循环的硬件停顿模型">为什么需要双缓冲？单缓冲主循环的硬件停顿模型</h2>
+<p>在 Kernel 10 的主循环中，每个 <code>BK</code> 迭代严格服从“<strong>加载 $\rightarrow$ 屏障 $\rightarrow$ 计算 $\rightarrow$ 屏障</strong>”的串行节拍：</p>
+<pre><code class="hljs language-text">Kernel 10（单缓冲，所有 Warp 同步交替）：
+[Load Tile 0] ─sync─▶ [Compute Tile 0] ─sync─▶ [Load Tile 1] ─sync─▶ [Compute Tile 1] ─sync─▶ ...
+|&lt;── T_load ─&gt;|       |&lt;─── T_comp ──&gt;|       |&lt;── T_load ─&gt;|       |&lt;─── T_comp ──&gt;|
+</code></pre>
+<p>以 <code>BM = 128, BN = 128, BK = 16</code> 为例，单个 Blocktile 的算术与访存规模如下：</p>
+<p>\[
+\text{FLOPs}_{\text{tile}} = 2 \cdot BM \cdot BN \cdot BK = 2 \times 128 \times 128 \times 16 = 524{,}288\text{ FLOPs} \quad (262{,}144\text{ FMA})
+\]</p>
+<p>\[
+\text{Bytes}_{\text{GMEM,tile}} = (BM \cdot BK + BK \cdot BN) \times 4\text{ B} = 4{,}096 \times 4\text{ B} = 16{,}384\text{ B} = 16\text{ KB}
+\]</p>
+<p>此时块级算术强度高达 $524{,}288 / 16{,}384 = 32\text{ FLOP/B}$，在 RTX A6000（GDDR6 带宽 768 GB/s，cuBLAS 实测算力 23.25 TFLOP/s，硬件平衡点约为 $23.25\text{ T} / 0.768\text{ T} \approx 30.3\text{ FLOP/B}$）上已进入算力受限区。然而，即使 $T_{\text{comp}} > T_{\text{load}}$，单缓冲仍存在不可回避的硬件空泡：</p>
+<ol>
+<li><strong>屏障排空开销（Barrier Drain）</strong>：每次 <code>Load</code> 结束后的 <code>__syncthreads()</code> 必须等待线程块内<strong>最慢的那一条 L2/DRAM 缓存行</strong>返回（通常 200–400 周期），期间所有已经拿到数据的 Warp 全部处于 <code>Stall Barrier</code> 状态，FP32 ALU 完全空闲。</li>
+<li><strong>指令流串行化</strong>：由于 <code>As</code> / <code>Bs</code> 只有一份槽位，硬件无法在当前分块还在计算时提前发射下一个分块的 <code>LDG</code> 请求，因此单缓冲的总耗时为串行相加：</li>
+</ol>
+<p>\[
+T_{\text{single}}(N_{\text{tiles}}) = N_{\text{tiles}} \cdot (T_{\text{load}} + T_{\text{comp}} + 2 T_{\text{sync}})
+\]</p>
+<p>而理想两级双缓冲（分配两份 SMEM 槽位 <code>B0</code> 与 <code>B1</code>）允许在计算当前槽位的同时后台预取下一槽位，理想总耗时收敛至两者的最大值：</p>
+<p>\[
+T_{\text{double,ideal}}(N_{\text{tiles}}) \approx T_{\text{load}} + (N_{\text{tiles}} - 1) \cdot \max(T_{\text{load}}, T_{\text{comp}}) + T_{\text{comp}}
+\]</p>
+<p>当 $T_{\text{comp}} \ge T_{\text{load}}$ 时，GMEM 加载延迟理论上可以被<strong>完全隐藏</strong>在计算周期背后。</p>
+<div class="callout takeaway"><p><strong>硬件第一性原理</strong>：双缓冲能否带来真实加速，取决于两个严苛前提：（1）SMEM 翻倍不能把 SM 占用率压垮到无法隐藏指令发射延迟；（2）负责预取的操作本身不能抢占过多 Warp 调度槽或引入额外的串行同步阶段。Kernel 11 恰好同时踩中了这两个陷阱。</p>
+</div>
+<hr>
+<h2 id="kernel-11-深潜半块错相分工为何反而暴跌-207">Kernel 11 深潜：半块错相分工为何反而暴跌 20.7%？</h2>
+<p>上游仓库的 <code>11_kernel_double_buffering.cuh</code> 在 4096×4096 基准测试中仅跑出 <strong>17,278.3 GFLOP/s（74.3% cuBLAS）</strong>，比未做双缓冲的 Kernel 10（21,779.3 GFLOP/s）整整慢了 <strong>20.7%</strong>。许多初学者直觉上会以为“加了双缓冲怎么反而更慢？”——只要把它的三阶段同步时间线与 GA102 的 SM 资源账算清楚，答案会精确得令人惊讶。</p>
+<h3 id="1-kernel-11-的三阶段错相执行时间线">1. Kernel 11 的三阶段错相执行时间线</h3>
+<p>Kernel 11 通过 <code>bool doubleBufferIdx = threadIdx.x &gt;= (NUM_THREADS / 2)</code> 将 256 个线程（8 个 Warp）平分为 <strong>Half 0（Warp 0–3）</strong> 与 <strong>Half 1（Warp 4–7）</strong>。由于每个 Warp 都负责矩阵 <code>C</code> 中互不重叠的一块 <code>WM × WN</code> 输出区域，Half 0 与 Half 1 <strong>都必须对所有分块执行计算</strong>，无法像 Hopper Warp Specialization 那样“一半只读、一半只算”。因此，作者设计了一个步长为 <code>2 * BK</code>、包含 3 个 <code>__syncthreads()</code> 的错相周期：</p>
+<pre><code class="hljs language-text">Prologue:
+  Half 0 (W0..3): [Load B0 (tile 0)]  ──▶ sync
+  Half 1 (W4..7): [      IDLE      ]  ──▶ sync
+
+Main Loop (每次迭代步进 2*BK，处理 B0 与 B1 两个分块):
+  ┌─────────────── Phase 1 ──────────────┐   ┌────────── Phase 2 ──────────┐   ┌─────────────── Phase 3 ──────────────┐
+  │ Half 0: Compute B0 (4 Warps 计算)     │─▶│ Half 0: Compute B1 (4 Warps) │─▶│ Half 0: Load next B0 (随后干等!)      │─▶
+  │ Half 1: Load B1 (随后干等!)           │─▶│ Half 1: Compute B0 (4 Warps) │─▶│ Half 1: Compute B1 (4 Warps 计算)      │─▶
+  └──────────────────────────────────────┘   └─────────────────────────────┘   └──────────────────────────────────────┘
+                 sync #1                                 sync #2                               sync #3
+</code></pre>
+<h3 id="2-致命瓶颈一三阶段屏障强行把2-块计算拉长成3-拍串行">2. 致命瓶颈一：三阶段屏障强行把“2 块计算”拉长成“3 拍串行”</h3>
+<p>请直接推导每 <code>2 * BK</code>（即 <strong>2 个分块</strong>）在 Kernel 11 中的关键路径耗时：</p>
+<ul>
+<li><strong>Phase 1</strong>：Half 0 用 4 个 Warp 计算 <code>B0</code>（耗时 $T_{\text{comp,half}}$），Half 1 用 4 个 Warp 加载 <code>B1</code>（耗时 $T_{\text{load,half}}$）。受 <code>sync #1</code> 制约，Phase 1 耗时为 $\max(T_{\text{comp,half}}, T_{\text{load,half}})$。</li>
+<li><strong>Phase 2</strong>：Half 0 算 <code>B1</code>、Half 1 算 <code>B0</code>，全块 8 个 Warp 同时满载计算，耗时为 $T_{\text{comp,all}}$。</li>
+<li><strong>Phase 3</strong>：Half 0 加载下一轮 <code>B0</code>，Half 1 用 4 个 Warp 计算 <code>B1</code>。受 <code>sync #3</code> 制约，Phase 3 耗时为 $\max(T_{\text{comp,half}}, T_{\text{load,half}})$。</li>
+</ul>
+<p>因此，Kernel 11 处理 2 个分块的总耗时为：</p>
+<p>\[
+T_{\text{K11}}(2\text{ tiles}) = T_{\text{comp,all}} + 2 \cdot \max(T_{\text{comp,half}}, T_{\text{load,half}}) + 3 T_{\text{sync}}
+\]</p>
+<p>在算力受限区（$T_{\text{comp,half}} \gg T_{\text{load,half}}$），即便假设加载时间归零，总耗时仍然满足：</p>
+<p>\[
+T_{\text{K11}}(2\text{ tiles}) \ge T_{\text{comp,all}} + 2 T_{\text{comp,half}}
+\]</p>
+<p><strong>核心问题来了：$T_{\text{comp,half}}$ 等于 $\frac{1}{2} T_{\text{comp,all}}$ 吗？</strong></p>
+<p><strong>不等于！</strong> 在 RTX A6000（GA102）上，单个 SM 有 4 个独立分区（Sub-core / Warp Scheduler），每个分区每周期可发射 1 条 32-wide FP32 FFMA 指令，但 FFMA 指令流水线延迟为 <strong>4 个周期</strong>，而 SMEM <code>LDS</code> 延迟约为 <strong>20–30 个周期</strong>。</p>
+<ul>
+<li>在 Kernel 11 的默认配置（<code>NUM_THREADS=256, BM=128, BN=256, BK=16, WM=128, WN=32, WMITER=2, WNITER=1, TM=8, TN=8</code>）下，由于寄存器和共享内存限制，<strong>每个 SM 只能驻留 1 个线程块（共 8 个 Warp，平均每个 Warp Scheduler 仅 2 个 Warp）</strong>。</li>
+<li>在 <strong>Phase 1 和 Phase 3</strong> 中，负责加载的那 4 个 Warp 一旦把 12 条 <code>LDG.E.128</code> 写完 SMEM，就立即撞上 <code>__syncthreads()</code> 进入休眠！此时整个 SM 上只有 <strong>4 个计算 Warp</strong>——也就是<strong>每个 Warp Scheduler 只剩下 1 个活跃 Warp</strong>！</li>
+<li>单 Warp 在单分区内无法通过 Warp 级切换（TLP）来掩盖 <code>LDS</code> 读延迟和寄存器数据依赖停顿，导致 4 个 Warp 算完自己那一半输出所需的时间 $T_{\text{comp,half}}$ <strong>远大于 $\frac{1}{2} T_{\text{comp,all}}$</strong>（逼近 $0.75\text{–}0.85 \cdot T_{\text{comp,all}}$）！</li>
+<li>代入上式：$T_{\text{K11}}(2\text{ tiles}) \approx (1 + 2 \times 0.8) T_{\text{comp,all}} = 2.6 \, T_{\text{comp,all}}$，相比全块满载所需的 $2.0 \, T_{\text{comp,all}}$，有效计算吞吐直接打折到 $2.0 / 2.6 \approx 77\%$——这与实测从 21,779.3 跌至 17,278.3 GFLOP/s（比率 <strong>79.3%</strong>）完美吻合！</li>
+</ul>
+<h3 id="3-致命瓶颈二同一-kernel-内的寄存器并集膨胀">3. 致命瓶颈二：同一 Kernel 内的“寄存器并集膨胀”</h3>
+<p>在 <code>if (doubleBufferIdx == 0) { ... } else { ... }</code> 这种软件分支分工模式下，CUDA 编译器必须为线程块内的<strong>所有 256 个线程</strong>统一分配相同的寄存器数——即“加载路径所需寄存器”与“计算路径所需寄存器”的<strong>并集</strong>：</p>
+<ul>
+<li><code>threadResults[WMITER * TM * WNITER * TN]</code> = <code>float[2 * 8 * 1 * 8]</code> = <strong>128 个寄存器</strong></li>
+<li><code>regM[16]</code> + <code>regN[8]</code> = <strong>24 个寄存器</strong></li>
+<li><code>float4 tmp</code>、双分支的循环计数器、Gmem/Smem 偏移指针与谓词寄存器 $\approx$ <strong>25–40 个寄存器</strong></li>
+<li>合计单线程约 <strong>175–190 个寄存器</strong>！</li>
+</ul>
+<details class="problem-details"><summary>自测推导：计算 Kernel 11 在 RTX A6000 (GA102) 上的 Occupancy 上界与脚本剪枝缺陷</summary><div class="details-body"><p><strong>1. GA102 单 SM 硬件上限与 K11 资源核算</strong></p>
+<p>RTX A6000（GA102, <code>sm_86</code>）单个 SM 具备：</p>
+<ul>
+<li>32-bit 寄存器总量：$65{,}536$ 个（单线程上限 255 个）</li>
+<li>共享内存总量：$100\text{ KB}$（单线程块默认静态上限 $48\text{ KB}$）</li>
+<li>最大驻留线程数：$1{,}536$（48 个 Warp），最大驻留块数：16</li>
+</ul>
+<p>对于 K11 默认配置（<code>NUM_THREADS=256, BM=128, BN=256, BK=16, TM=8, TN=8, WMITER=2, WNITER=1</code>）：</p>
+<ul>
+<li><strong>SMEM 限制</strong>：
+\[\text{SMEM}_{\text{block}} = 2 \times (128 \times 16 + 16 \times 256) \times 4\text{ B} = 49{,}152\text{ B} = 48\text{ KB}\]
+SMEM 最多允许 $\lfloor 100 / 48 \rfloor = 2$ 个 Block/SM。</li>
+<li><strong>寄存器限制</strong>：
+按单线程 180 个寄存器估算，单块占用 $256 \times 180 = 46{,}080$ 个寄存器。
+寄存器文件最多允许：
+\[\left\lfloor \frac{65{,}536}{46{,}080} \right\rfloor = \mathbf{1}\text{ Block/SM}\]</li>
+<li><strong>结论</strong>：K11 被寄存器文件锁死在 <strong>1 Block/SM（8 Warps/SM，理论占用率 $8/48 = 16.7\%$）</strong>；而在 Phase 1 与 Phase 3 中，仅有 4 个 Warp 在计算，实际活跃计算占用率腰斩至 <strong>$4/48 = 8.3\%$（每 Scheduler 1 Warp）</strong>！</li>
+</ul>
+<p><strong>2. <code>scripts/kernel_11_autotuner.sh</code> 中隐藏的剪枝缺陷</strong></p>
+<p>对比 <code>scripts/kernel_11_autotuner.sh</code>（第 64–87 行）与 <code>src/runner.cu</code>（第 430–445 行）：</p>
+<ul>
+<li>在 K11 中，每次 <code>loadFromGmem</code> 仅由 <code>NUM_THREADS / 2</code> 个线程执行，因此 <code>runner.cu</code> 中的 <code>static_assert</code> 检查的是：<pre><code class="hljs language-cpp"><span class="hljs-keyword">static_assert</span>((K11_NUM_THREADS / <span class="hljs-number">2</span> * <span class="hljs-number">4</span>) % K11_BK == <span class="hljs-number">0</span>);
+<span class="hljs-keyword">static_assert</span>((K11_BM * K11_BK) % (<span class="hljs-number">4</span> * K11_NUM_THREADS / <span class="hljs-number">2</span>) == <span class="hljs-number">0</span>);
+</code></pre>
+</li>
+<li>但 <code>kernel_11_autotuner.sh</code> 沿用了 K10 的检查公式 <code>(NUM_THREADS * 4) % BK == 0</code> 与 <code>(BM * BK) % (4 * NUM_THREADS) == 0</code>（少了 <code>/ 2</code>），也没有过滤掉 <code>2 * (BM * BK + BK * BN) * 4 &gt; 49152</code> 的共享内存超限配置。因此自动调优过程中会有大量无效配置逃过脚本剪枝、在 <code>make</code> 阶段才触发编译报错，白白耗费搜索时间。</li>
+</ul>
+</div></details>
+<hr>
+<div class="callout announce"><p><strong>破局方向（详见下一章 Part 12）</strong></p>
+<p>Kernel 11 证明了在缺乏动态寄存器重分配（<code>setmaxnreg</code>）的 Ampere GPU 上，靠分支把单个 Thread Block 劈成两半反而破坏发射并行度。要实现真正有效的软件流水，必须让 <strong>100% 的 Warp 同时参与计算</strong>，并交给硬件异步拷贝引擎 <strong><code>cp.async</code>（<code>LDGSTS</code>）</strong> 完成后台搬运——这正是 <strong><a href="../k12-double-buffering-async/">Part 12：Kernel 12 <code>cp.async</code> 与 CUTLASS / Tensor Core 演进 →</a></strong> 的主题。</p>
+</div>
+</article>
+      
+      <nav class="chapter-pager" aria-label="章节导航">
+        <a class="pager-card prev" href="../k10-warptiling/"><span class="pager-dir">← 上一章 (Part 10)</span><span class="pager-title">K10：Warptiling 三级分块</span></a>
+        <a class="pager-card next" href="../k12-double-buffering-async/"><span class="pager-dir">下一章 (Part 12) →</span><span class="pager-title">K12：cp.async 与现代前沿</span></a>
+      </nav>
+    </main>
+    <aside class="toc-sidebar" aria-label="本页目录"><div class="toc-title">本页目录</div><ul class="toc-list"><li class="toc-h2"><a href="#为什么需要双缓冲单缓冲主循环的硬件停顿模型">为什么需要双缓冲？单缓冲主循环的硬件停顿模型</a></li><li class="toc-h2"><a href="#kernel-11-深潜半块错相分工为何反而暴跌-207">Kernel 11 深潜：半块错相分工为何反而暴跌 20.7%？</a></li><li class="toc-h3"><a href="#1-kernel-11-的三阶段错相执行时间线">1. Kernel 11 的三阶段错相执行时间线</a></li><li class="toc-h3"><a href="#2-致命瓶颈一三阶段屏障强行把2-块计算拉长成3-拍串行">2. 致命瓶颈一：三阶段屏障强行把“2 块计算”拉长成“3 拍串行”</a></li><li class="toc-h3"><a href="#3-致命瓶颈二同一-kernel-内的寄存器并集膨胀">3. 致命瓶颈二：同一 Kernel 内的“寄存器并集膨胀”</a></li></ul></aside>
+  </div>
+  <div class="lightbox" id="imgLightbox" hidden><img id="lightboxImg" src="" alt="" /></div>
+  <script src="../../assets/app.js"></script>
+  <script src="../../assets/widgets.js"></script>
+</body>
+</html>

@@ -46,10 +46,12 @@
 <a class="nav-link" href="../k5-2d-blocktiling/"><span class="nav-part">P5</span><span>K5：2D Blocktiling</span></a>
 <a class="nav-link active" href="../k6-vectorize/"><span class="nav-part">P6</span><span>K6：float4 向量化与转置</span></a>
 <div class="sidebar-group-title">进阶调优与前沿</div>
-<a class="nav-link" href="../k7-k8-bank-conflicts/"><span class="nav-part">P7</span><span>K7–K8：Bank Conflict 实测</span></a>
-<a class="nav-link" href="../k9-autotuning/"><span class="nav-part">P8</span><span>K9：模板化自动调优</span></a>
-<a class="nav-link" href="../k10-warptiling/"><span class="nav-part">P9</span><span>K10：Warptiling 三级分块</span></a>
-<a class="nav-link" href="../k11-k12-double-buffering/"><span class="nav-part">P10</span><span>K11–K12：双缓冲与前沿延伸</span></a></aside>
+<a class="nav-link" href="../k7-bank-conflicts/"><span class="nav-part">P7</span><span>K7：Bank Conflict 线性化</span></a>
+<a class="nav-link" href="../k8-bank-extra-col/"><span class="nav-part">P8</span><span>K8：Extra-Col 列填充与脚本</span></a>
+<a class="nav-link" href="../k9-autotuning/"><span class="nav-part">P9</span><span>K9：模板化自动调优</span></a>
+<a class="nav-link" href="../k10-warptiling/"><span class="nav-part">P10</span><span>K10：Warptiling 三级分块</span></a>
+<a class="nav-link" href="../k11-double-buffering/"><span class="nav-part">P11</span><span>K11：半块双缓冲与自动调优</span></a>
+<a class="nav-link" href="../k12-double-buffering-async/"><span class="nav-part">P12</span><span>K12：cp.async 与现代前沿</span></a></aside>
     <main class="article-wrap">
       <header class="chapter-header">
         <div class="chapter-kicker">Part 6 · 交互精学版</div>
@@ -407,7 +409,7 @@ Bs[innerRowB * BN + innerColB * <span class="hljs-number">4</span> + <span class
       
       <nav class="chapter-pager" aria-label="章节导航">
         <a class="pager-card prev" href="../k5-2d-blocktiling/"><span class="pager-dir">← 上一章 (Part 5)</span><span class="pager-title">K5：2D Blocktiling</span></a>
-        <a class="pager-card next" href="../k7-k8-bank-conflicts/"><span class="pager-dir">下一章 (Part 7) →</span><span class="pager-title">K7–K8：Bank Conflict 实测</span></a>
+        <a class="pager-card next" href="../k7-bank-conflicts/"><span class="pager-dir">下一章 (Part 7) →</span><span class="pager-title">K7：Bank Conflict 线性化</span></a>
       </nav>
     </main>
     <aside class="toc-sidebar" aria-label="本页目录"><div class="toc-title">本页目录</div><ul class="toc-list"><li class="toc-h2"><a href="#一核心瓶颈诊断为何字节数相同指令数却决定生死">一、核心瓶颈诊断：为何字节数相同，指令数却决定生死？</a></li><li class="toc-h2"><a href="#二优化一在-smem-中转置-as解锁-lds128500-gflops">二、优化一：在 SMEM 中转置 As，解锁 LDS.128（+500 GFLOP/s）</a></li><li class="toc-h3"><a href="#1-kernel-5-为何只有-bs-触发了-lds128as-却退化为-8-条-lds">1. Kernel 5 为何只有 Bs 触发了 LDS.128，As 却退化为 8 条 LDS？</a></li><li class="toc-h3"><a href="#2-转置-as-后的内存布局与图解">2. 转置 As 后的内存布局与图解</a></li><li class="toc-h3"><a href="#3-sass-指令数收益核算">3. SASS 指令数收益核算</a></li><li class="toc-h2"><a href="#三优化二float4-向量化-gmem-与对齐契约再提速-176-tflops">三、优化二：float4 向量化 GMEM 与对齐契约（再提速 ~1.76 TFLOP/s）</a></li><li class="toc-h3"><a href="#1-为什么编译器能自动向量化-smem却拒绝自动向量化-gmem">1. 为什么编译器能自动向量化 SMEM，却拒绝自动向量化 GMEM？</a></li><li class="toc-h3"><a href="#2-gmem-搬运循环消除与-cache-sector-cache-line-几何分析">2. GMEM 搬运循环消除与 Cache Sector / Cache Line 几何分析</a></li><li class="toc-h3"><a href="#3-epilogue结果写回-c的同步向量化">3. Epilogue（结果写回 C）的同步向量化</a></li><li class="toc-h2"><a href="#四数学推导smem-32-bank-冲突全量审计">四、数学推导：SMEM 32-Bank 冲突全量审计</a></li><li class="toc-h3"><a href="#1-写入-bssts128-0-冲突">1. 写入 Bs（STS.128）—— 0 冲突</a></li><li class="toc-h3"><a href="#2-读取-as2-lds128-0-冲突硬件广播">2. 读取 As（2 × LDS.128）—— 0 冲突（硬件广播）</a></li><li class="toc-h3"><a href="#3-转置写入-as4-sts-2-way-bank-conflict">3. 转置写入 As（4 × STS）—— 2-Way Bank Conflict！</a></li><li class="toc-h3"><a href="#4-读取-bs2-lds128-2-way-bank-conflict">4. 读取 Bs（2 × LDS.128）—— 2-Way Bank Conflict！</a></li><li class="toc-h2"><a href="#五kernel-5-vs-kernel-6-全维度对比">五、Kernel 5 vs Kernel 6 全维度对比</a></li><li class="toc-h2"><a href="#六自测推导与源码细节核查">六、自测推导与源码细节核查</a></li></ul></aside>

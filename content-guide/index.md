@@ -20,7 +20,8 @@
 | 负优化对照 | **K8: Extra-Col Offset** | `16459.2` | 70.8% | $B_s$ 增设 Padding 列错开 Bank 模 32 | 消除冲突，但**打破 16B 对齐退化为标量加载**（反降） |
 | 架构适配 | **K9: Autotuning** | `19721.0` | 84.8% | 模板化 `BM/BN/BK/TM/TN` + 网格搜索 | 手拍超参次优（+8.1%） → **缺乏 Warp 级局部性与寄存器调度** |
 | 三级分块 | **K10: Warptiling** | `21779.3` | 93.7% | Block → Warp → Thread 三级分块映射 | Warp 级数据局部性与指令并行度逼近硬件极限 |
-| 流水探索 | **K11 / K12: Double Buffering** | `17278.3`（K11） | 74.3% | 双 SMEM 缓冲区重叠 GMEM 加载与 FMA 计算 | 同步双缓冲翻倍 SMEM/寄存器占用导致 Occupancy 下滑（详见第 10 章） |
+| 流水探索 | **K11: Double Buffering** | `17278.3` | 74.3% | 半块 Warp 分工双 SMEM 缓冲（`11_kernel`） | 同步双缓冲三阶段屏障墙 + 寄存器膨胀导致回落 |
+| 异步原型 | **K12: `cp.async` Pipeline** | `—` | `—` | Ampere `cuda::memcpy_async` + 双 `cuda::barrier` | 矩阵 A 标量 `cp.async.ca` 与双同步墙揭示 CUTLASS 演进 |
 | 闭源上限 | **K0: cuBLAS FP32** | `23249.6` | 100.0% | NVIDIA 汇编级调优（SASS 调度 + 预取流水） | 全精度 FP32 CUDA Core 工程参考极限 |
 
 <div markdown="1" class="callout">
@@ -172,7 +173,7 @@ GPU Kernel 启动是**异步（Asynchronous）**的，用 CPU `gettimeofday` 包
 
 ## 本站阅读路线建议
 
-- **追求直观硬件洞察**：直接留在当前 **交互精学版**，按 `Part 1 (K1)` → `Part 10 (K11–K12)` 顺序推进，每章配齐微架构推导、Roofline / Bank Conflict / Warp 映射交互实验与源码 diff 拆解。
+- **追求直观硬件洞察**：直接留在当前 **交互精学版**，按 `Part 1 (K1)` → `Part 12 (K12)` 顺序推进，每章配齐微架构推导、Roofline / Bank Conflict / Warp 映射交互实验与源码 diff 拆解。
 - **需要核对原著表述或查阅完整可编译源码**：随时点击右上角 **完整译文版**，无缝切换至对应章节的 Simon Boehm 原文逐段精译与完整上游 `.cuh` 源码清单。
 
 接下来，让我们进入 **Part 1：Kernel 1（Naive）**，从最直观的 15 行 CUDA 矩阵乘法出发，亲眼看看为什么它只跑出了理论峰值的 1%。

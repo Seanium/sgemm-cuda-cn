@@ -46,13 +46,15 @@
 <a class="nav-link" href="../k5-2d-blocktiling/"><span class="nav-part">P5</span><span>K5：2D Blocktiling</span></a>
 <a class="nav-link" href="../k6-vectorize/"><span class="nav-part">P6</span><span>K6：float4 向量化与转置</span></a>
 <div class="sidebar-group-title">进阶调优与前沿</div>
-<a class="nav-link" href="../k7-k8-bank-conflicts/"><span class="nav-part">P7</span><span>K7–K8：Bank Conflict 实测</span></a>
-<a class="nav-link active" href="../k9-autotuning/"><span class="nav-part">P8</span><span>K9：模板化自动调优</span></a>
-<a class="nav-link" href="../k10-warptiling/"><span class="nav-part">P9</span><span>K10：Warptiling 三级分块</span></a>
-<a class="nav-link" href="../k11-k12-double-buffering/"><span class="nav-part">P10</span><span>K11–K12：双缓冲与前沿延伸</span></a></aside>
+<a class="nav-link" href="../k7-bank-conflicts/"><span class="nav-part">P7</span><span>K7：Bank Conflict 线性化</span></a>
+<a class="nav-link" href="../k8-bank-extra-col/"><span class="nav-part">P8</span><span>K8：Extra-Col 列填充与脚本</span></a>
+<a class="nav-link active" href="../k9-autotuning/"><span class="nav-part">P9</span><span>K9：模板化自动调优</span></a>
+<a class="nav-link" href="../k10-warptiling/"><span class="nav-part">P10</span><span>K10：Warptiling 三级分块</span></a>
+<a class="nav-link" href="../k11-double-buffering/"><span class="nav-part">P11</span><span>K11：半块双缓冲与自动调优</span></a>
+<a class="nav-link" href="../k12-double-buffering-async/"><span class="nav-part">P12</span><span>K12：cp.async 与现代前沿</span></a></aside>
     <main class="article-wrap">
       <header class="chapter-header">
-        <div class="chapter-kicker">Part 8 · 完整译文版</div>
+        <div class="chapter-kicker">Part 9 · 完整译文版</div>
         <h1 class="chapter-title">Kernel 9：CUDA 模板参数化与自动化超参搜索（Autotuning）</h1>
         <p class="chapter-subtitle">19,721 GFLOP/s（84.8% cuBLAS）：BM/BN/BK/TM/TN 搜索空间、寄存器溢出边界与搜索脚本</p>
         <div class="chapter-meta">
@@ -448,8 +450,8 @@ CONFIG_NUM=0
 </article>
       <section class="endnotes-section" id="footnotes"><h2>本节注释</h2><ol><li id="fn-1">我跳过了 Kernel 7 和 Kernel 8，这两个内核是我此前探索如何最佳消除共享内存 Bank Conflict（存储体冲突）时编写的。它们确实消除了冲突，但整体运行速度反而更慢，因此此处不再展开。 <a class="fn-back" href="#fnref-1">↩ 返回正文</a></li><li id="fn-2">一个不合理配置的例子：我希望将所有 SMEM 加载都向量化，因此 <code>BM * BK</code>（即 <code>As</code> 的元素总数）必须能被 <code>4 * NUM_THREADS</code> 整除——因为在 GMEM 到 SMEM 的加载循环的每一次迭代中，Block 内的每个线程都会发起一次 4 路宽（128-bit）的向量化加载。 <a class="fn-back" href="#fnref-2">↩ 返回正文</a></li><li id="fn-3">我猜这就是为什么像 Triton 这样的编译器会内置自动调优（Autotuning）例程。我也很好奇 cuBLAS 内部是如何处理的——他们很可能在 cuBLAS 二进制文件里内置了一张预计算好的映射表，将 <code>{GPU 型号, 矩阵尺寸, 数据类型, ...}</code> 直接映射到最优的 GEMM 实现。 <a class="fn-back" href="#fnref-3">↩ 返回正文</a></li><li id="fn-4">A100 的 FP32 算力低于 A6000，这也是其绝对 FLOP/s 数值偏低的原因（cuBLAS 在 A100 上的 FP32 SGEMM 达到 14.7 TFLOP/s）。NVIDIA 官方标称 A100 的 FP32 峰值为 19.5 TFLOP/s，而 A6000 为 38.7 TFLOP/s。 <a class="fn-back" href="#fnref-4">↩ 返回正文</a></li><li id="fn-5">我确信，只要有足够的时间、足够底层的硬件性能计数器（Performance Counters）访问权限，再加上和 NVIDIA 工程师面对面交流的机会，我终究能把背后的原因彻底弄明白。怀着“计算机归根结底是可以被理解的”这样一种坚定信念，是一件好事。 <a class="fn-back" href="#fnref-5">↩ 返回正文</a></li></ol></section>
       <nav class="chapter-pager" aria-label="章节导航">
-        <a class="pager-card prev" href="../k7-k8-bank-conflicts/"><span class="pager-dir">← 上一章 (Part 7)</span><span class="pager-title">K7–K8：Bank Conflict 实测</span></a>
-        <a class="pager-card next" href="../k10-warptiling/"><span class="pager-dir">下一章 (Part 9) →</span><span class="pager-title">K10：Warptiling 三级分块</span></a>
+        <a class="pager-card prev" href="../k8-bank-extra-col/"><span class="pager-dir">← 上一章 (Part 8)</span><span class="pager-title">K8：Extra-Col 列填充与脚本</span></a>
+        <a class="pager-card next" href="../k10-warptiling/"><span class="pager-dir">下一章 (Part 10) →</span><span class="pager-title">K10：Warptiling 三级分块</span></a>
       </nav>
     </main>
     <aside class="toc-sidebar" aria-label="本页目录"><div class="toc-title">本页目录</div><ul class="toc-list"><li class="toc-h2"><a href="#kernel-9自动调优autotuning1注-1-我跳过了-kernel-7-和-kernel-8这两个内核是我此前探索如何最佳消除共享内存-bank-conflict存储体冲突时编写的它们确实消除了冲突但整体运行速度反而更慢因此此处不再展开">Kernel 9：自动调优（Autotuning）[1][注 1] 我跳过了 Kernel 7 和 Kernel 8，这两个内核是我此前探索如何最佳消除共享内存 Bank Conflict（存储体冲突）时编写的。它们确实消除了冲突，但整体运行速度反而更慢，因此此处不再展开。</a></li><li class="toc-h2"><a href="#完整源码srckernels9kernelautotunedcuh">完整源码：src/kernels/9_kernel_autotuned.cuh</a></li><li class="toc-h3"><a href="#核心代码逐段解析">核心代码逐段解析</a></li><li class="toc-h2"><a href="#启动配置与编译期断言srcrunnercu">启动配置与编译期断言：src/runner.cu</a></li><li class="toc-h2"><a href="#完整自动化搜索脚本scriptskernel9autotunersh">完整自动化搜索脚本：scripts/kernel_9_autotuner.sh</a></li><li class="toc-h3"><a href="#脚本工作流拆解">脚本工作流拆解</a></li><li class="toc-h2"><a href="#性能基准与跨-gpu-架构对比">性能基准与跨 GPU 架构对比</a></li></ul></aside>

@@ -1,0 +1,414 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Kernel 12：cuda::memcpy_async 双缓冲与 CUTLASS / Tensor Core 演进 · 完整译文版 · SGEMM_CUDA</title>
+  <meta name="description" content="Ampere cp.async 异步流水、cuBLAS 100% 边界以及 Hopper TMA / WGMMA 与 Blackwell TMEM" />
+  <link rel="stylesheet" href="../assets/styles.css" />
+  <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/highlight.js@11.10.0/styles/github-dark.min.css" />
+  <script>
+    window.MathJax = {
+      tex: { inlineMath: [['$', '$'], ['\\(', '\\)']], displayMath: [['$$', '$$'], ['\\[', '\\]']], processEscapes: true, tags: 'ams' },
+      options: { skipHtmlTags: ['script', 'noscript', 'style', 'textarea', 'pre', 'code'] }
+    };
+  </script>
+  <script id="MathJax-script" async src="https://cdn.jsdelivr.net/npm/mathjax@3/es5/tex-mml-chtml.js"></script>
+</head>
+<body>
+  <div class="progress-bar" id="readProgress"></div>
+  <header class="site-header">
+    <div class="header-left">
+      <button type="button" class="menu-btn" id="menuToggle" aria-label="打开章节目录">☰</button>
+      <a class="brand" href="../index.html">SGEMM_CUDA<span>完整译文版</span></a>
+    </div>
+    <div class="header-right">
+      <nav class="version-switch" aria-label="切换阅读版本">
+        <a href="../guide/k12-double-buffering-async/" class="">交互精学版</a>
+        <a href="./" class="active">完整译文版</a>
+      </nav>
+      <a class="icon-btn" href="https://siboehm.com/articles/22/CUDA-MMM" target="_blank" rel="noopener">原著 Worklog ↗</a>
+      <a class="icon-btn" href="https://github.com/Seanium/sgemm-cuda-cn" target="_blank" rel="noopener" aria-label="GitHub 仓库" title="查看 GitHub 仓库">
+        <svg viewBox="0 0 16 16" width="16" height="16" fill="currentColor" aria-hidden="true"><path d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27.68 0 1.36.09 2 .27 1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.013 8.013 0 0016 8c0-4.42-3.58-8-8-8z"/></svg>
+      </a>
+      <button type="button" class="icon-btn" id="themeToggle">☾ 深色</button>
+    </div>
+  </header>
+  <div class="sidebar-backdrop" id="sidebarBackdrop" hidden></div>
+  <div class="page-shell">
+    <aside class="sidebar" id="sidebarNav" aria-label="全书章节导航"><div class="sidebar-group-title">基线与内存优化</div>
+<a class="nav-link" href="../index.html"><span class="nav-part">P0</span><span>总览与基准测试全景</span></a>
+<a class="nav-link" href="../k1-naive/"><span class="nav-part">P1</span><span>K1：朴素实现与理论下界</span></a>
+<a class="nav-link" href="../k2-coalescing/"><span class="nav-part">P2</span><span>K2：Global Memory 合并</span></a>
+<a class="nav-link" href="../k3-smem-blocking/"><span class="nav-part">P3</span><span>K3：共享内存分块缓存</span></a>
+<div class="sidebar-group-title">分块与向量化</div>
+<a class="nav-link" href="../k4-1d-blocktiling/"><span class="nav-part">P4</span><span>K4：1D Blocktiling</span></a>
+<a class="nav-link" href="../k5-2d-blocktiling/"><span class="nav-part">P5</span><span>K5：2D Blocktiling</span></a>
+<a class="nav-link" href="../k6-vectorize/"><span class="nav-part">P6</span><span>K6：float4 向量化与转置</span></a>
+<div class="sidebar-group-title">进阶调优与前沿</div>
+<a class="nav-link" href="../k7-bank-conflicts/"><span class="nav-part">P7</span><span>K7：Bank Conflict 线性化</span></a>
+<a class="nav-link" href="../k8-bank-extra-col/"><span class="nav-part">P8</span><span>K8：Extra-Col 列填充与脚本</span></a>
+<a class="nav-link" href="../k9-autotuning/"><span class="nav-part">P9</span><span>K9：模板化自动调优</span></a>
+<a class="nav-link" href="../k10-warptiling/"><span class="nav-part">P10</span><span>K10：Warptiling 三级分块</span></a>
+<a class="nav-link" href="../k11-double-buffering/"><span class="nav-part">P11</span><span>K11：半块双缓冲与自动调优</span></a>
+<a class="nav-link active" href="../k12-double-buffering-async/"><span class="nav-part">P12</span><span>K12：cp.async 与现代前沿</span></a></aside>
+    <main class="article-wrap">
+      <header class="chapter-header">
+        <div class="chapter-kicker">Part 12 · 完整译文版</div>
+        <h1 class="chapter-title">Kernel 12：cuda::memcpy_async 双缓冲与 CUTLASS / Tensor Core 演进</h1>
+        <p class="chapter-subtitle">Ampere cp.async 异步流水、cuBLAS 100% 边界以及 Hopper TMA / WGMMA 与 Blackwell TMEM</p>
+        <div class="chapter-meta">
+          <span>原著：<a href="https://github.com/siboehm/SGEMM_CUDA" target="_blank" rel="noopener">siboehm/SGEMM_CUDA ↗</a></span>
+          <span>·</span>
+          <a href="../guide/k12-double-buffering-async/">切换至交互精学版 →</a>
+        </div>
+      </header>
+      <article class="prose"><p>在 Kernel 11（Part 11）中，将 Thread Block 硬拆为“一半加载、一半计算”并借助 <code>__syncthreads()</code> 进行三阶段错相协作，因调优阶段仅半数 Warp 参与计算及寄存器并集膨胀，性能反而跌至 17,278.3 GFLOP/s。为此，<code>siboehm/SGEMM_CUDA</code> 仓库的最后一个内核 <strong><code>12_kernel_double_buffering.cuh</code>（<code>runSgemmDoubleBuffering2</code>）</strong> 转向了 Ampere 架构硬件原生支持的异步拷贝机制：<strong><code>cuda::memcpy_async</code> + 双 <code>cuda::barrier</code></strong>。</p>
+<p>本章完整收录 Kernel 12 的源代码并逐行分析其三段式流水线设计及仍存留的性能短板，最后将视野扩展至工业界 <strong>CUTLASS / cuBLAS 如何拿满 SIMT FP32 最后 6% 性能，以及向 Tensor Core MMA / Hopper TMA + WGMMA / Blackwell TMEM 的跨代演进</strong>。</p>
+<h2 id="完整源码与设计剖析srckernels12kerneldoublebufferingcuh">完整源码与设计剖析：<code>src/kernels/12_kernel_double_buffering.cuh</code></h2>
+<p>为了彻底消除 Kernel 11 中的半块 Warp 闲置与“GMEM $\rightarrow$ 寄存器 $\rightarrow$ SMEM”中转带宽，作者在 <code>src/kernels/12_kernel_double_buffering.cuh</code> 中引入了 Ampere 架构硬件异步拷贝接口 <code>cuda::memcpy_async</code> 与双 <code>cuda::barrier</code>，实现了<strong>全块协同的软件流水线双缓冲</strong>。</p>
+<h3 id="完整源码srckernels12kerneldoublebufferingcuh">完整源码：<code>src/kernels/12_kernel_double_buffering.cuh</code></h3>
+<pre><code class="hljs language-cpp"><span class="hljs-meta">#<span class="hljs-keyword">pragma</span> once</span>
+
+<span class="hljs-meta">#<span class="hljs-keyword">include</span> <span class="hljs-string">&lt;algorithm&gt;</span></span>
+<span class="hljs-meta">#<span class="hljs-keyword">include</span> <span class="hljs-string">&lt;cassert&gt;</span></span>
+<span class="hljs-meta">#<span class="hljs-keyword">include</span> <span class="hljs-string">&lt;cooperative_groups.h&gt;</span></span>
+<span class="hljs-meta">#<span class="hljs-keyword">include</span> <span class="hljs-string">&lt;cstdio&gt;</span></span>
+<span class="hljs-meta">#<span class="hljs-keyword">include</span> <span class="hljs-string">&lt;cstdlib&gt;</span></span>
+<span class="hljs-meta">#<span class="hljs-keyword">include</span> <span class="hljs-string">&lt;cublas_v2.h&gt;</span></span>
+<span class="hljs-meta">#<span class="hljs-keyword">include</span> <span class="hljs-string">&lt;cuda/barrier&gt;</span></span>
+<span class="hljs-meta">#<span class="hljs-keyword">include</span> <span class="hljs-string">&lt;cuda_runtime.h&gt;</span></span>
+
+<span class="hljs-meta">#<span class="hljs-keyword">define</span> CEIL_DIV(M, N) (((M) + (N)-1) / (N))</span>
+
+<span class="hljs-keyword">namespace</span> {
+<span class="hljs-keyword">template</span> &lt;<span class="hljs-type">const</span> <span class="hljs-type">int</span> BM, <span class="hljs-type">const</span> <span class="hljs-type">int</span> BN, <span class="hljs-type">const</span> <span class="hljs-type">int</span> BK, <span class="hljs-type">const</span> <span class="hljs-type">int</span> rowStrideA,
+          <span class="hljs-type">const</span> <span class="hljs-type">int</span> rowStrideB, <span class="hljs-keyword">typename</span> T&gt;
+<span class="hljs-function">__device__ <span class="hljs-type">void</span> <span class="hljs-title">loadFromGmem</span><span class="hljs-params">(<span class="hljs-type">int</span> N, <span class="hljs-type">int</span> K, <span class="hljs-type">float</span> *A, <span class="hljs-type">float</span> *B, <span class="hljs-type">float</span> *As,
+                             <span class="hljs-type">float</span> *Bs, <span class="hljs-type">int</span> innerRowA, <span class="hljs-type">int</span> innerColA,
+                             <span class="hljs-type">int</span> innerRowB, <span class="hljs-type">int</span> innerColB, T &amp;barrier)</span> </span>{
+
+  <span class="hljs-keyword">for</span> (uint offset = <span class="hljs-number">0</span>; offset + rowStrideA &lt;= BM; offset += rowStrideA) {
+    cuda::<span class="hljs-built_in">memcpy_async</span>(&amp;As[(innerColA * <span class="hljs-number">4</span> + <span class="hljs-number">0</span>) * BM + innerRowA + offset],
+                       &amp;A[(innerRowA + offset) * K + innerColA * <span class="hljs-number">4</span>],
+                       cuda::<span class="hljs-built_in">aligned_size_t</span>&lt;<span class="hljs-keyword">sizeof</span>(<span class="hljs-type">float</span>)&gt;(<span class="hljs-keyword">sizeof</span>(<span class="hljs-type">float</span>)),
+                       barrier);
+    cuda::<span class="hljs-built_in">memcpy_async</span>(&amp;As[(innerColA * <span class="hljs-number">4</span> + <span class="hljs-number">1</span>) * BM + innerRowA + offset],
+                       &amp;A[(innerRowA + offset) * K + innerColA * <span class="hljs-number">4</span> + <span class="hljs-number">1</span>],
+                       cuda::<span class="hljs-built_in">aligned_size_t</span>&lt;<span class="hljs-keyword">sizeof</span>(<span class="hljs-type">float</span>)&gt;(<span class="hljs-keyword">sizeof</span>(<span class="hljs-type">float</span>)),
+                       barrier);
+    cuda::<span class="hljs-built_in">memcpy_async</span>(&amp;As[(innerColA * <span class="hljs-number">4</span> + <span class="hljs-number">2</span>) * BM + innerRowA + offset],
+                       &amp;A[(innerRowA + offset) * K + innerColA * <span class="hljs-number">4</span> + <span class="hljs-number">2</span>],
+                       cuda::<span class="hljs-built_in">aligned_size_t</span>&lt;<span class="hljs-keyword">sizeof</span>(<span class="hljs-type">float</span>)&gt;(<span class="hljs-keyword">sizeof</span>(<span class="hljs-type">float</span>)),
+                       barrier);
+    cuda::<span class="hljs-built_in">memcpy_async</span>(&amp;As[(innerColA * <span class="hljs-number">4</span> + <span class="hljs-number">3</span>) * BM + innerRowA + offset],
+                       &amp;A[(innerRowA + offset) * K + innerColA * <span class="hljs-number">4</span> + <span class="hljs-number">3</span>],
+                       cuda::<span class="hljs-built_in">aligned_size_t</span>&lt;<span class="hljs-keyword">sizeof</span>(<span class="hljs-type">float</span>)&gt;(<span class="hljs-keyword">sizeof</span>(<span class="hljs-type">float</span>)),
+                       barrier);
+  }
+
+  <span class="hljs-keyword">for</span> (uint offset = <span class="hljs-number">0</span>; offset + rowStrideB &lt;= BK; offset += rowStrideB) {
+    cuda::<span class="hljs-built_in">memcpy_async</span>(&amp;Bs[(innerRowB + offset) * BN + innerColB * <span class="hljs-number">4</span>],
+                       &amp;B[(innerRowB + offset) * N + innerColB * <span class="hljs-number">4</span>],
+                       cuda::<span class="hljs-built_in">aligned_size_t</span>&lt;<span class="hljs-keyword">sizeof</span>(float4)&gt;(<span class="hljs-keyword">sizeof</span>(float4)),
+                       barrier);
+  }
+}
+
+<span class="hljs-keyword">template</span> &lt;<span class="hljs-type">const</span> <span class="hljs-type">int</span> BM, <span class="hljs-type">const</span> <span class="hljs-type">int</span> BN, <span class="hljs-type">const</span> <span class="hljs-type">int</span> BK, <span class="hljs-type">const</span> <span class="hljs-type">int</span> WM, <span class="hljs-type">const</span> <span class="hljs-type">int</span> WN,
+          <span class="hljs-type">const</span> <span class="hljs-type">int</span> WMITER, <span class="hljs-type">const</span> <span class="hljs-type">int</span> WNITER, <span class="hljs-type">const</span> <span class="hljs-type">int</span> WSUBM, <span class="hljs-type">const</span> <span class="hljs-type">int</span> WSUBN,
+          <span class="hljs-type">const</span> <span class="hljs-type">int</span> TM, <span class="hljs-type">const</span> <span class="hljs-type">int</span> TN&gt;
+<span class="hljs-function">__device__ <span class="hljs-type">void</span>
+<span class="hljs-title">processFromSmem</span><span class="hljs-params">(<span class="hljs-type">float</span> *regM, <span class="hljs-type">float</span> *regN, <span class="hljs-type">float</span> *threadResults, <span class="hljs-type">const</span> <span class="hljs-type">float</span> *As,
+                <span class="hljs-type">const</span> <span class="hljs-type">float</span> *Bs, <span class="hljs-type">const</span> uint warpRow, <span class="hljs-type">const</span> uint warpCol,
+                <span class="hljs-type">const</span> uint threadRowInWarp, <span class="hljs-type">const</span> uint threadColInWarp)</span> </span>{
+  <span class="hljs-keyword">for</span> (uint dotIdx = <span class="hljs-number">0</span>; dotIdx &lt; BK; ++dotIdx) {
+    <span class="hljs-comment">// populate registers for whole warptile</span>
+    <span class="hljs-keyword">for</span> (uint wSubRowIdx = <span class="hljs-number">0</span>; wSubRowIdx &lt; WMITER; ++wSubRowIdx) {
+      <span class="hljs-keyword">for</span> (uint i = <span class="hljs-number">0</span>; i &lt; TM; ++i) {
+        regM[wSubRowIdx * TM + i] =
+            As[(dotIdx * BM) + warpRow * WM + wSubRowIdx * WSUBM +
+               threadRowInWarp * TM + i];
+      }
+    }
+    <span class="hljs-keyword">for</span> (uint wSubColIdx = <span class="hljs-number">0</span>; wSubColIdx &lt; WNITER; ++wSubColIdx) {
+      <span class="hljs-keyword">for</span> (uint i = <span class="hljs-number">0</span>; i &lt; TN; ++i) {
+        regN[wSubColIdx * TN + i] =
+            Bs[(dotIdx * BN) + warpCol * WN + wSubColIdx * WSUBN +
+               threadColInWarp * TN + i];
+      }
+    }
+
+    <span class="hljs-comment">// execute warptile matmul</span>
+    <span class="hljs-keyword">for</span> (uint wSubRowIdx = <span class="hljs-number">0</span>; wSubRowIdx &lt; WMITER; ++wSubRowIdx) {
+      <span class="hljs-keyword">for</span> (uint wSubColIdx = <span class="hljs-number">0</span>; wSubColIdx &lt; WNITER; ++wSubColIdx) {
+        <span class="hljs-comment">// calculate per-thread results</span>
+        <span class="hljs-keyword">for</span> (uint resIdxM = <span class="hljs-number">0</span>; resIdxM &lt; TM; ++resIdxM) {
+          <span class="hljs-keyword">for</span> (uint resIdxN = <span class="hljs-number">0</span>; resIdxN &lt; TN; ++resIdxN) {
+            threadResults[(wSubRowIdx * TM + resIdxM) * (WNITER * TN) +
+                          (wSubColIdx * TN) + resIdxN] +=
+                regM[wSubRowIdx * TM + resIdxM] *
+                regN[wSubColIdx * TN + resIdxN];
+          }
+        }
+      }
+    }
+  }
+}
+
+} <span class="hljs-comment">// namespace</span>
+
+<span class="hljs-comment">/*
+ * @tparam BM The threadblock size for M dimension SMEM caching.
+ * @tparam BN The threadblock size for N dimension SMEM caching.
+ * @tparam BK The threadblock size for K dimension SMEM caching.
+ * @tparam WM M dim of continuous tile computed by each warp
+ * @tparam WN N dim of continuous tile computed by each warp
+ * @tparam WMITER The number of subwarp tiling steps in M dimension.
+ * @tparam WNITER The number of subwarp tiling steps in N dimension.
+ * @tparam TM The per-thread tile size for M dimension.
+ * @tparam TN The per-thread tile size for N dimension.
+ */</span>
+<span class="hljs-keyword">template</span> &lt;<span class="hljs-type">const</span> <span class="hljs-type">int</span> BM, <span class="hljs-type">const</span> <span class="hljs-type">int</span> BN, <span class="hljs-type">const</span> <span class="hljs-type">int</span> BK, <span class="hljs-type">const</span> <span class="hljs-type">int</span> WM, <span class="hljs-type">const</span> <span class="hljs-type">int</span> WN,
+          <span class="hljs-type">const</span> <span class="hljs-type">int</span> WNITER, <span class="hljs-type">const</span> <span class="hljs-type">int</span> TM, <span class="hljs-type">const</span> <span class="hljs-type">int</span> TN, <span class="hljs-type">const</span> <span class="hljs-type">int</span> NUM_THREADS&gt;
+__global__ <span class="hljs-type">void</span> __launch_bounds__(NUM_THREADS)
+    <span class="hljs-built_in">runSgemmDoubleBuffering2</span>(<span class="hljs-type">int</span> M, <span class="hljs-type">int</span> N, <span class="hljs-type">int</span> K, <span class="hljs-type">float</span> alpha, <span class="hljs-type">float</span> *A,
+                             <span class="hljs-type">float</span> *B, <span class="hljs-type">float</span> beta, <span class="hljs-type">float</span> *C) {
+  <span class="hljs-keyword">auto</span> block = cooperative_groups::this_thread_block();
+  __shared__ cuda::barrier&lt;cuda::thread_scope::thread_scope_block&gt; frontBarrier;
+  __shared__ cuda::barrier&lt;cuda::thread_scope::thread_scope_block&gt; backBarrier;
+  <span class="hljs-keyword">auto</span> frontBarrierPtr = &amp;frontBarrier;
+  <span class="hljs-keyword">auto</span> backBarrierPtr = &amp;backBarrier;
+  <span class="hljs-keyword">if</span> (block.<span class="hljs-built_in">thread_rank</span>() == <span class="hljs-number">0</span>) {
+    <span class="hljs-built_in">init</span>(&amp;frontBarrier, block.<span class="hljs-built_in">size</span>());
+    <span class="hljs-built_in">init</span>(&amp;backBarrier, block.<span class="hljs-built_in">size</span>());
+  }
+  __syncthreads();
+
+  <span class="hljs-type">const</span> uint cRow = blockIdx.y;
+  <span class="hljs-type">const</span> uint cCol = blockIdx.x;
+
+  <span class="hljs-comment">// Placement of the warp in the threadblock tile</span>
+  <span class="hljs-type">const</span> uint warpIdx = threadIdx.x / WARPSIZE; <span class="hljs-comment">// the warp this thread is in</span>
+  <span class="hljs-type">const</span> uint warpCol = warpIdx % (BN / WN);
+  <span class="hljs-type">const</span> uint warpRow = warpIdx / (BN / WN);
+
+  <span class="hljs-comment">// size of the warp subtile</span>
+  <span class="hljs-keyword">constexpr</span> uint WMITER = (WM * WN) / (WARPSIZE * TM * TN * WNITER);
+  <span class="hljs-keyword">constexpr</span> uint WSUBM = WM / WMITER; <span class="hljs-comment">// 64/2=32</span>
+  <span class="hljs-keyword">constexpr</span> uint WSUBN = WN / WNITER; <span class="hljs-comment">// 32/2=16</span>
+
+  <span class="hljs-comment">// Placement of the thread in the warp subtile</span>
+  <span class="hljs-type">const</span> uint threadIdxInWarp = threadIdx.x % WARPSIZE;         <span class="hljs-comment">// [0, 31]</span>
+  <span class="hljs-type">const</span> uint threadColInWarp = threadIdxInWarp % (WSUBN / TN); <span class="hljs-comment">// i%(16/4)</span>
+  <span class="hljs-type">const</span> uint threadRowInWarp = threadIdxInWarp / (WSUBN / TN); <span class="hljs-comment">// i/4</span>
+
+  <span class="hljs-comment">// allocate space for the current blocktile in SMEM</span>
+  __shared__ <span class="hljs-type">float</span> As[<span class="hljs-number">2</span> * BM * BK];
+  __shared__ <span class="hljs-type">float</span> Bs[<span class="hljs-number">2</span> * BK * BN];
+
+  <span class="hljs-comment">// Move blocktile to beginning of A&#x27;s row and B&#x27;s column</span>
+  A += cRow * BM * K;
+  B += cCol * BN;
+  <span class="hljs-comment">// Move C_ptr to warp&#x27;s output tile</span>
+  C += (cRow * BM + warpRow * WM) * N + cCol * BN + warpCol * WN;
+
+  <span class="hljs-comment">// calculating the indices that this thread will load into SMEM</span>
+  <span class="hljs-comment">// we&#x27;ll load 128bit / 32bit = 4 elements per thread at each step</span>
+  <span class="hljs-type">const</span> uint innerRowA = threadIdx.x / (BK / <span class="hljs-number">4</span>);
+  <span class="hljs-type">const</span> uint innerColA = threadIdx.x % (BK / <span class="hljs-number">4</span>);
+  <span class="hljs-keyword">constexpr</span> uint rowStrideA = (NUM_THREADS * <span class="hljs-number">4</span>) / BK;
+  <span class="hljs-type">const</span> uint innerRowB = threadIdx.x / (BN / <span class="hljs-number">4</span>);
+  <span class="hljs-type">const</span> uint innerColB = threadIdx.x % (BN / <span class="hljs-number">4</span>);
+  <span class="hljs-keyword">constexpr</span> uint rowStrideB = NUM_THREADS / (BN / <span class="hljs-number">4</span>);
+
+  <span class="hljs-comment">// allocate thread-local cache for results in registerfile</span>
+  <span class="hljs-type">float</span> threadResults[WMITER * TM * WNITER * TN] = {<span class="hljs-number">0.0</span>};
+  <span class="hljs-comment">// we cache into registers on the warptile level</span>
+  <span class="hljs-type">float</span> regM[WMITER * TM] = {<span class="hljs-number">0.0</span>};
+  <span class="hljs-type">float</span> regN[WNITER * TN] = {<span class="hljs-number">0.0</span>};
+
+  <span class="hljs-type">int</span> As_offset = <span class="hljs-number">0</span>;
+  <span class="hljs-type">int</span> Bs_offset = <span class="hljs-number">0</span>;
+
+  <span class="hljs-comment">// double-buffering: load first blocktile into SMEM</span>
+  <span class="hljs-built_in">loadFromGmem</span>&lt;BM, BN, BK, rowStrideA, rowStrideB&gt;(
+      N, K, A, B, As + As_offset * BM * BK, Bs + Bs_offset * BK * BN, innerRowA,
+      innerColA, innerRowB, innerColB, (*frontBarrierPtr));
+
+  <span class="hljs-comment">// outer-most loop over block tiles</span>
+  <span class="hljs-keyword">for</span> (uint bkIdx = <span class="hljs-number">0</span>; bkIdx &lt; K - BK; bkIdx += BK) {
+    <span class="hljs-comment">// double-buffering: load next blocktile into SMEM</span>
+    <span class="hljs-built_in">loadFromGmem</span>&lt;BM, BN, BK, rowStrideA, rowStrideB&gt;(
+        N, K, A + BK, B + BK * N, As + (<span class="hljs-number">1</span> - As_offset) * BM * BK,
+        Bs + (<span class="hljs-number">1</span> - Bs_offset) * BK * BN, innerRowA, innerColA, innerRowB,
+        innerColB, (*backBarrierPtr));
+
+    <span class="hljs-comment">// compute the current blocktile</span>
+    (*frontBarrierPtr).<span class="hljs-built_in">arrive_and_wait</span>();
+    <span class="hljs-built_in">processFromSmem</span>&lt;BM, BN, BK, WM, WN, WMITER, WNITER, WSUBM, WSUBN, TM, TN&gt;(
+        regM, regN, threadResults, As + As_offset * BM * BK,
+        Bs + Bs_offset * BK * BN, warpRow, warpCol, threadRowInWarp,
+        threadColInWarp);
+    A += BK;     <span class="hljs-comment">// move BK columns to right</span>
+    B += BK * N; <span class="hljs-comment">// move BK rows down</span>
+
+    As_offset = <span class="hljs-number">1</span> - As_offset;
+    Bs_offset = <span class="hljs-number">1</span> - Bs_offset;
+    <span class="hljs-comment">// swap the front and back barriers</span>
+    <span class="hljs-keyword">auto</span> tmp = frontBarrierPtr;
+    frontBarrierPtr = backBarrierPtr;
+    backBarrierPtr = tmp;
+
+    __syncthreads();
+  }
+
+  <span class="hljs-comment">// compute the last blocktile</span>
+  (*frontBarrierPtr).<span class="hljs-built_in">arrive_and_wait</span>();
+  <span class="hljs-built_in">processFromSmem</span>&lt;BM, BN, BK, WM, WN, WMITER, WNITER, WSUBM, WSUBN, TM, TN&gt;(
+      regM, regN, threadResults, As + As_offset * BM * BK,
+      Bs + Bs_offset * BK * BN, warpRow, warpCol, threadRowInWarp,
+      threadColInWarp);
+
+  <span class="hljs-comment">// write out the results</span>
+  <span class="hljs-keyword">for</span> (uint wSubRowIdx = <span class="hljs-number">0</span>; wSubRowIdx &lt; WMITER; ++wSubRowIdx) {
+    <span class="hljs-keyword">for</span> (uint wSubColIdx = <span class="hljs-number">0</span>; wSubColIdx &lt; WNITER; ++wSubColIdx) {
+      <span class="hljs-comment">// move C pointer to current warp subtile</span>
+      <span class="hljs-type">float</span> *C_interim = C + (wSubRowIdx * WSUBM) * N + wSubColIdx * WSUBN;
+      <span class="hljs-keyword">for</span> (uint resIdxM = <span class="hljs-number">0</span>; resIdxM &lt; TM; resIdxM += <span class="hljs-number">1</span>) {
+        <span class="hljs-keyword">for</span> (uint resIdxN = <span class="hljs-number">0</span>; resIdxN &lt; TN; resIdxN += <span class="hljs-number">4</span>) {
+          <span class="hljs-comment">// load C vector into registers</span>
+          float4 tmp = <span class="hljs-keyword">reinterpret_cast</span>&lt;float4 *&gt;(
+              &amp;C_interim[(threadRowInWarp * TM + resIdxM) * N +
+                         threadColInWarp * TN + resIdxN])[<span class="hljs-number">0</span>];
+          <span class="hljs-comment">// perform GEMM update in reg</span>
+          <span class="hljs-type">const</span> <span class="hljs-type">int</span> i = (wSubRowIdx * TM + resIdxM) * (WNITER * TN) +
+                        wSubColIdx * TN + resIdxN;
+          tmp.x = alpha * threadResults[i + <span class="hljs-number">0</span>] + beta * tmp.x;
+          tmp.y = alpha * threadResults[i + <span class="hljs-number">1</span>] + beta * tmp.y;
+          tmp.z = alpha * threadResults[i + <span class="hljs-number">2</span>] + beta * tmp.z;
+          tmp.w = alpha * threadResults[i + <span class="hljs-number">3</span>] + beta * tmp.w;
+          <span class="hljs-comment">// write back</span>
+          <span class="hljs-keyword">reinterpret_cast</span>&lt;float4 *&gt;(
+              &amp;C_interim[(threadRowInWarp * TM + resIdxM) * N +
+                         threadColInWarp * TN + resIdxN])[<span class="hljs-number">0</span>] = tmp;
+        }
+      }
+    }
+  }
+}
+</code></pre>
+<h3 id="kernel-12-逐段工程剖析">Kernel 12 逐段工程剖析</h3>
+<p>在 <code>src/runner.cu</code> 中，Kernel 12 的默认配置为：<code>NUM_THREADS = 128</code>（4 个 Warp）、<code>BM = 128</code>、<code>BN = 128</code>、<code>BK = 16</code>、<code>WM = 64</code>、<code>WN = 64</code>、<code>WNITER = 4</code>（推导出 <code>WMITER = 1</code>）、<code>TM = 8</code>、<code>TN = 4</code>。双缓冲共享内存占用为 $2 \times (128 \times 16 + 16 \times 128) \times 4\text{ B} = 32\text{ KB}$（远低于 K11 的 48 KB，GA102 单 SM 100 KB 共享内存可容纳最多 3 个线程块）。</p>
+<ol>
+<li><strong>硬件异步拷贝与双屏障初始化（L108–L117）</strong>：
+<ul>
+<li>使用 <code>&lt;cuda/barrier&gt;</code> 在共享内存中声明 <code>frontBarrier</code> 与 <code>backBarrier</code>（作用域为 <code>thread_scope_block</code>），由 <code>thread_rank() == 0</code> 线程初始化预期到达数 <code>block.size()</code>，再以 <code>__syncthreads()</code> 确保所有线程可见。</li>
+<li>当 <code>cuda::memcpy_async</code> 绑定 <code>cuda::barrier</code> 并在 <code>sm_80+</code>（Ampere 及更新架构）上编译时，NVCC 将其降级为 PTX 的 <code>cp.async</code> 与 <code>cp.async.mbarrier.arrive</code>（SASS 中对应 <code>LDGSTS</code> 指令）：数据直接从 GMEM/L2 经由异步拷贝引擎写入 SMEM，<strong>完全绕过寄存器文件</strong>，且拷贝指令本身非阻塞发射。</li>
+</ul>
+</li>
+<li><strong>标准软件流水三段式结构（Prologue / Main Loop / Epilogue，L165–L203）</strong>：
+<ul>
+<li><strong>序言（Prologue，L165–L168）</strong>：全体 128 个线程协作发起第 0 块数据的异步加载，绑定至 <code>frontBarrierPtr</code>，目标为槽位 <code>0</code>。</li>
+<li><strong>主循环（Main Loop，L171–L195）</strong>：<code>bkIdx</code> 以 <code>BK</code> 为步长遍历至 <code>K - BK</code>：
+<ol>
+<li>立即发起<strong>下一块</strong>（<code>A + BK</code>, <code>B + BK * N</code>）到相反槽位（<code>1 - offset</code>）的异步加载，绑定至 <code>backBarrierPtr</code>；</li>
+<li>调用 <code>(*frontBarrierPtr).arrive_and_wait()</code>，阻塞等待<strong>当前块</strong>异步拷贝完成；</li>
+<li>全块 100% 的 Warp 同时进入 <code>processFromSmem</code> 计算当前槽位，在此期间下一块的 <code>LDGSTS</code> 在后台并行执行；</li>
+<li>翻转槽位索引 <code>As_offset = 1 - As_offset; Bs_offset = 1 - Bs_offset;</code> 并交换 <code>frontBarrierPtr</code> 与 <code>backBarrierPtr</code>；</li>
+<li>调用 <code>__syncthreads()</code>，防止跑得快的 Warp 进入下一次迭代后过早覆写其他 Warp 仍在读取的旧前槽位。</li>
+</ol>
+</li>
+<li><strong>尾声（Epilogue，L197–L203）</strong>：等待最后一个分块就绪并完成最后一次 <code>processFromSmem</code>。</li>
+</ul>
+</li>
+<li><strong>隐藏在 <code>loadFromGmem</code> 中的关键性能短板（L22–L47）</strong>：
+<ul>
+<li><strong>矩阵 B（L41–L46）</strong>：使用 <code>cuda::aligned_size_t&lt;sizeof(float4)&gt;(sizeof(float4))</code>（16 字节对齐），完美映射到 Ampere 的 <code>cp.async.cg.shared.global</code>（128-bit，绕过 L1 直接从 L2 写入 SMEM，单条 <code>LDGSTS.E.BYPASS.128</code> 完成 4 个 <code>float</code>）。</li>
+<li><strong>矩阵 A（L22–L39）</strong>：由于 Kernel 12 延续了在写入 <code>As</code> 时实时转置的设计，源端相邻的 4 个 <code>float</code> 被分散写入 <code>As</code> 中相隔 <code>BM</code> 的 4 个非连续地址，因此被迫拆成 <strong>4 次 4 字节（<code>sizeof(float)</code>）标量 <code>cuda::memcpy_async</code></strong>！在 Ampere 硬件上，只有 16 字节传输支持 L1 旁路（<code>cp.async.cg</code>），4 字节传输退化为 <code>cp.async.ca</code>，不仅使矩阵 A 的 <code>LDGSTS</code> 指令发射数暴增 <strong>4 倍</strong>、加剧 MIO/LSU 队列压力，还浪费了 L1 缓存带宽。</li>
+<li><strong>缺少第二级（SMEM $\rightarrow$ 寄存器）双缓冲与多级环形缓冲</strong>：K12 每轮仍需同时付出 <code>cuda::barrier</code> 同步与 <code>__syncthreads()</code> 开销，且在 <code>processFromSmem</code> 的 <code>dotIdx</code> 内层循环中未对 <code>regM</code>/<code>regN</code> 实施寄存器级预取。</li>
+</ul>
+</li>
+</ol>
+<hr>
+<h2 id="架构对比与前沿演进从-k11k12-到-cublascutlass-与-tensor-core">架构对比与前沿演进：从 K11/K12 到 cuBLAS、CUTLASS 与 Tensor Core</h2>
+<div class="table-wrap"><table>
+<thead>
+<tr>
+<th style="text-align:left">维度</th>
+<th style="text-align:left">Kernel 10（Warptiling）</th>
+<th style="text-align:left">Kernel 11（半块分工双缓冲）</th>
+<th style="text-align:left">Kernel 12（<code>cp.async</code> 双缓冲）</th>
+<th style="text-align:left">现代 cuBLAS / CUTLASS（SIMT &amp; Tensor Core）</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td style="text-align:left"><strong>缓冲级数与路径</strong></td>
+<td style="text-align:left">单缓冲（GMEM $\rightarrow$ RF $\rightarrow$ SMEM）</td>
+<td style="text-align:left">双缓冲（GMEM $\rightarrow$ RF $\rightarrow$ SMEM）</td>
+<td style="text-align:left">双缓冲（<code>cp.async</code> GMEM $\rightarrow$ SMEM，绕过 RF）</td>
+<td style="text-align:left">多级环形缓冲（3–4 级 <code>cp.async</code> / TMA）+ RF 级双缓冲</td>
+</tr>
+<tr>
+<td style="text-align:left"><strong>线程/Warp 分工</strong></td>
+<td style="text-align:left">全体同步加载 $\rightarrow$ 全体计算</td>
+<td style="text-align:left">对半错相分工（每 <code>2*BK</code> 经过 3 次屏障）</td>
+<td style="text-align:left">全体发起异步预取 $\rightarrow$ 全体计算</td>
+<td style="text-align:left">Ampere 全块流水；Hopper 专用 Producer/Consumer Warp Specialization</td>
+</tr>
+<tr>
+<td style="text-align:left"><strong>矩阵 A 加载指令</strong></td>
+<td style="text-align:left"><code>LDG.E.128</code> + 4×<code>STS.32</code></td>
+<td style="text-align:left"><code>LDG.E.128</code> + 4×<code>STS.32</code>（半块负载加倍）</td>
+<td style="text-align:left">4× 4B <code>cp.async.ca</code>（转置破坏 16B 对齐）</td>
+<td style="text-align:left">16B <code>cp.async.cg</code> / TMA + SMEM XOR Swizzle</td>
+</tr>
+<tr>
+<td style="text-align:left"><strong>SMEM $\rightarrow$ RF 流水</strong></td>
+<td style="text-align:left">无（单级 <code>regM</code>/<code>regN</code>）</td>
+<td style="text-align:left">无</td>
+<td style="text-align:left">无</td>
+<td style="text-align:left">寄存器 ping-pong 预取，彻底掩盖 <code>LDS.128</code> 延迟</td>
+</tr>
+<tr>
+<td style="text-align:left"><strong>4096×4096 实测（A6000）</strong></td>
+<td style="text-align:left"><strong>21,779.3 GFLOP/s（93.7%）</strong></td>
+<td style="text-align:left"><strong>17,278.3 GFLOP/s（74.3%）</strong></td>
+<td style="text-align:left">实验原型（待去除 A 标量 <code>cp.async</code> 与冗余同步）</td>
+<td style="text-align:left"><strong>23,249.6 GFLOP/s（100% FP32）</strong>；Tensor Core TF32/FP16 可达 150–300+ TFLOP/s</td>
+</tr>
+</tbody>
+</table></div>
+<p>工业级 GEMM 库之所以能拿下 K10 之后的最后 6% 并向更高算力维度跃迁，依靠的是两层演进：</p>
+<ol>
+<li><strong>吃透 SIMT FP32 最后 6%</strong>：
+<ul>
+<li><strong>两级软件流水线</strong>：外层使用 3–4 级 <code>cp.async</code> 环形队列（<code>cp.async.commit_group</code> / <code>cp.async.wait_group</code>）掩盖 200–400 周期的显存/L2 延迟；内层在寄存器侧建立 <code>regM[2]</code>/<code>regN[2]</code> 双缓冲，用当前 <code>dotIdx</code> 的 <code>FFMA</code> 掩盖下一拍 <code>dotIdx + 1</code> 的 <code>LDS.128</code>（~25 周期）延迟。</li>
+<li><strong>XOR Swizzle 共享内存布局</strong>：无需额外 padding 列，通过地址异或映射同时保证 128-bit <code>cp.async.cg</code> / <code>LDS.128</code> 向量化对齐与零 Bank Conflict。</li>
+<li><strong>CTA 光栅化重排（Threadblock Swizzling）与 Split-K / Stream-K</strong>：按空间局部性重排 Block 调度顺序以提高 84 个 SM 间的 L2 缓存命中率，并在瘦长/小规模矩阵上拆分 K 维消除尾效应（Wave Quantization）。</li>
+<li><strong>SASS 级指令交错与 Reuse Cache 调优</strong>：cuBLAS 对 <code>FFMA.reuse</code> 标位与寄存器 Bank 冲突做了精细的手工调度。</li>
+</ul>
+</li>
+<li><strong>跃迁至现代 Tensor Core 架构（Ampere $\rightarrow$ Hopper $\rightarrow$ Blackwell）</strong>：
+<ul>
+<li><strong>Ampere（<code>sm_80</code>/<code>sm_86</code>）</strong>：Warp 级同步矩阵指令 <code>mma.sync</code>（SASS 中为 <code>HMMA</code>），将单周期吞吐从 FP32 SIMT 提升 4×（TF32）至 8×（FP16/BF16）。</li>
+<li><strong>Hopper（<code>sm_90</code>）</strong>：引入 <strong>TMA（Tensor Memory Accelerator）</strong> 与 <strong>WGMMA（Warpgroup MMA）</strong>，并结合 <code>setmaxnreg.inc</code> / <code>setmaxnreg.dec</code> 动态寄存器重分配——专职 Producer Warp 仅占用极少寄存器（如 24–40 个）负责单线程发射 TMA 异步块传输，释放出的寄存器全部划归 Consumer Warpgroup（可达 232–240 个/线程）用于大型 <code>wgmma.mma_async</code> 累加器，从硬件层面根治了 Kernel 11 尝试 Warp 分工时遭遇的寄存器并集膨胀与半块算力闲置难题。</li>
+<li><strong>Blackwell（<code>sm_100</code>）</strong>：进一步推出片上专用 <strong>TMEM（Tensor Memory）</strong> 存放累加器，彻底解耦矩阵计算与通用寄存器文件（RF），并通过单线程异步 <code>tcgen05.mma</code> 与 2-CTA 协同计算把 GEMM 流水线推进到新的硬件范式。</li>
+</ul>
+</li>
+</ol>
+</article>
+      
+      <nav class="chapter-pager" aria-label="章节导航">
+        <a class="pager-card prev" href="../k11-double-buffering/"><span class="pager-dir">← 上一章 (Part 11)</span><span class="pager-title">K11：半块双缓冲与自动调优</span></a>
+        <div></div>
+      </nav>
+    </main>
+    <aside class="toc-sidebar" aria-label="本页目录"><div class="toc-title">本页目录</div><ul class="toc-list"><li class="toc-h2"><a href="#完整源码与设计剖析srckernels12kerneldoublebufferingcuh">完整源码与设计剖析：src/kernels/12_kernel_double_buffering.cuh</a></li><li class="toc-h3"><a href="#完整源码srckernels12kerneldoublebufferingcuh">完整源码：src/kernels/12_kernel_double_buffering.cuh</a></li><li class="toc-h3"><a href="#kernel-12-逐段工程剖析">Kernel 12 逐段工程剖析</a></li><li class="toc-h2"><a href="#架构对比与前沿演进从-k11k12-到-cublascutlass-与-tensor-core">架构对比与前沿演进：从 K11/K12 到 cuBLAS、CUTLASS 与 Tensor Core</a></li></ul></aside>
+  </div>
+  <div class="lightbox" id="imgLightbox" hidden><img id="lightboxImg" src="" alt="" /></div>
+  <script src="../assets/app.js"></script>
+  
+</body>
+</html>

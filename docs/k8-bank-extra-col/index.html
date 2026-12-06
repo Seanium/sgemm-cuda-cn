@@ -3,8 +3,8 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Kernel 7 &amp; 8：Shared Memory Bank Conflict 消除与 bank_calc.py · 完整译文版 · SGEMM_CUDA</title>
-  <meta name="description" content="Linearize（K7）vs Extra-Col Padding（K8）：为何消除 Bank Conflict 反而变慢的工程复盘" />
+  <title>Kernel 8：Shared Memory Extra-Col 填充实验与 bank_calc.py · 完整译文版 · SGEMM_CUDA</title>
+  <meta name="description" content="16,459.2 GFLOP/s（70.8% cuBLAS）：133 列跨度如何破坏 16B 对齐与引发 4-way 写冲突" />
   <link rel="stylesheet" href="../assets/styles.css" />
   <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/highlight.js@11.10.0/styles/github-dark.min.css" />
   <script>
@@ -24,7 +24,7 @@
     </div>
     <div class="header-right">
       <nav class="version-switch" aria-label="切换阅读版本">
-        <a href="../guide/k7-k8-bank-conflicts/" class="">交互精学版</a>
+        <a href="../guide/k8-bank-extra-col/" class="">交互精学版</a>
         <a href="./" class="active">完整译文版</a>
       </nav>
       <a class="icon-btn" href="https://siboehm.com/articles/22/CUDA-MMM" target="_blank" rel="noopener">原著 Worklog ↗</a>
@@ -46,220 +46,25 @@
 <a class="nav-link" href="../k5-2d-blocktiling/"><span class="nav-part">P5</span><span>K5：2D Blocktiling</span></a>
 <a class="nav-link" href="../k6-vectorize/"><span class="nav-part">P6</span><span>K6：float4 向量化与转置</span></a>
 <div class="sidebar-group-title">进阶调优与前沿</div>
-<a class="nav-link active" href="../k7-k8-bank-conflicts/"><span class="nav-part">P7</span><span>K7–K8：Bank Conflict 实测</span></a>
-<a class="nav-link" href="../k9-autotuning/"><span class="nav-part">P8</span><span>K9：模板化自动调优</span></a>
-<a class="nav-link" href="../k10-warptiling/"><span class="nav-part">P9</span><span>K10：Warptiling 三级分块</span></a>
-<a class="nav-link" href="../k11-k12-double-buffering/"><span class="nav-part">P10</span><span>K11–K12：双缓冲与前沿延伸</span></a></aside>
+<a class="nav-link" href="../k7-bank-conflicts/"><span class="nav-part">P7</span><span>K7：Bank Conflict 线性化</span></a>
+<a class="nav-link active" href="../k8-bank-extra-col/"><span class="nav-part">P8</span><span>K8：Extra-Col 列填充与脚本</span></a>
+<a class="nav-link" href="../k9-autotuning/"><span class="nav-part">P9</span><span>K9：模板化自动调优</span></a>
+<a class="nav-link" href="../k10-warptiling/"><span class="nav-part">P10</span><span>K10：Warptiling 三级分块</span></a>
+<a class="nav-link" href="../k11-double-buffering/"><span class="nav-part">P11</span><span>K11：半块双缓冲与自动调优</span></a>
+<a class="nav-link" href="../k12-double-buffering-async/"><span class="nav-part">P12</span><span>K12：cp.async 与现代前沿</span></a></aside>
     <main class="article-wrap">
       <header class="chapter-header">
-        <div class="chapter-kicker">Part 7 · 完整译文版</div>
-        <h1 class="chapter-title">Kernel 7 &amp; 8：Shared Memory Bank Conflict 消除与 bank_calc.py</h1>
-        <p class="chapter-subtitle">Linearize（K7）vs Extra-Col Padding（K8）：为何消除 Bank Conflict 反而变慢的工程复盘</p>
+        <div class="chapter-kicker">Part 8 · 完整译文版</div>
+        <h1 class="chapter-title">Kernel 8：Shared Memory Extra-Col 填充实验与 bank_calc.py</h1>
+        <p class="chapter-subtitle">16,459.2 GFLOP/s（70.8% cuBLAS）：133 列跨度如何破坏 16B 对齐与引发 4-way 写冲突</p>
         <div class="chapter-meta">
           <span>原著：<a href="https://github.com/siboehm/SGEMM_CUDA" target="_blank" rel="noopener">siboehm/SGEMM_CUDA ↗</a></span>
           <span>·</span>
-          <a href="../guide/k7-k8-bank-conflicts/">切换至交互精学版 →</a>
+          <a href="../guide/k8-bank-extra-col/">切换至交互精学版 →</a>
         </div>
       </header>
-      <article class="prose"><p>在完成了 Kernel 6 的 <code>float4</code> 向量化访存后，NVIDIA Nsight Compute 性能分析器指出：当前内核仍存在 <strong>Shared Memory Bank Conflict（共享内存存储体冲突）</strong>，而 cuBLAS 则几乎完全避免了这类冲突。为此，Simon Boehm 在代码仓库中编写了 <strong>Kernel 7（<code>7_kernel_resolve_bank_conflicts.cuh</code>）</strong>、<strong>Kernel 8（<code>8_kernel_bank_extra_col.cuh</code>）</strong> 以及辅助分析脚本 <strong><code>scripts/bank_calc.py</code></strong>，分别尝试用<strong>内存布局线性化（Linearize）</strong>与<strong>额外列填充（Extra-Col Padding）</strong>两种经典手法消除 Bank Conflict。</p>
-<p>然而，在博客正文中 Simon Boehm 跳过了这两个内核，仅在 Kernel 9 开头以脚注形式简短说明：</p>
-<blockquote>
-<p>“我跳过了 Kernel 7 和 Kernel 8，这两个内核是我研究如何最佳消除共享内存 Bank Conflict 时写的。它们确实消除了冲突（或尝试消除冲突），但整体性能反而更慢，因此这里不再展开讨论。”</p>
-</blockquote>
-<p>从项目 <code>README.md</code> 的实测基准（NVIDIA RTX A6000，矩阵规模 $4096 \times 4096$）可以清晰看到这次“负优化”的量化结果：</p>
-<div class="table-wrap"><table>
-<thead>
-<tr>
-<th style="text-align:left">Kernel</th>
-<th style="text-align:center">A6000 吞吐量（GFLOP/s）</th>
-<th style="text-align:center">相对 cuBLAS 性能</th>
-<th style="text-align:center">相对 Kernel 6 变化</th>
-</tr>
-</thead>
-<tbody>
-<tr>
-<td style="text-align:left">Kernel 5: 2D Blocktiling</td>
-<td style="text-align:center"><code>15,971.7</code></td>
-<td style="text-align:center">68.7%</td>
-<td style="text-align:center">-12.4%</td>
-</tr>
-<tr>
-<td style="text-align:left"><strong>Kernel 6: Vectorized Mem Access</strong></td>
-<td style="text-align:center"><strong><code>18,237.3</code></strong></td>
-<td style="text-align:center"><strong>78.4%</strong></td>
-<td style="text-align:center"><strong>基线（0%）</strong></td>
-</tr>
-<tr>
-<td style="text-align:left"><strong>Kernel 7: Avoid Bank Conflicts (Linearize)</strong></td>
-<td style="text-align:center"><strong><code>16,213.4</code></strong></td>
-<td style="text-align:center"><strong>69.7%</strong></td>
-<td style="text-align:center"><strong>-11.1%</strong></td>
-</tr>
-<tr>
-<td style="text-align:left"><strong>Kernel 8: Avoid Bank Conflicts (Offset / Extra-Col)</strong></td>
-<td style="text-align:center"><strong><code>16,459.2</code></strong></td>
-<td style="text-align:center"><strong>70.8%</strong></td>
-<td style="text-align:center"><strong>-9.7%</strong></td>
-</tr>
-<tr>
-<td style="text-align:left">Kernel 0: cuBLAS (FP32)</td>
-<td style="text-align:center"><code>23,249.6</code></td>
-<td style="text-align:center">100.0%</td>
-<td style="text-align:center">+27.5%</td>
-</tr>
-</tbody>
-</table></div>
-<p>尽管在正文里被略过，但这两个“失败实验”恰好揭示了 GPU 底层优化中极易踩坑的核心权衡：<strong>消除 Bank Conflict 如果以牺牲 128-bit 向量化指令（<code>LDS.128</code> / <code>STS.128</code>）和引入额外地址计算为代价，净吞吐量反而会显著倒退。</strong> 下面完整呈现上游仓库中的三个源文件，并逐行进行工程剖析。</p>
-<hr>
-<h2 id="kernel-77kernelresolvebankconflictscuh线性化-bs-布局">Kernel 7：<code>7_kernel_resolve_bank_conflicts.cuh</code>（线性化 <code>Bs</code> 布局）</h2>
-<p>Kernel 7 基于 Kernel 6（默认启动参数 $BM = BN = 128,\; BK = TM = TN = 8$，每 Block 共 $(128 \times 128)/(8 \times 8) = 256$ 个线程，即 8 个 Warp），核心改动是对共享内存矩阵 <code>Bs</code> 的存储布局进行<strong>线性化重排（Linearize）</strong>，使得内层点积循环中同一 Warp 的相邻线程能够连续读取 <code>Bs</code> 中相邻地址的元素，从而在读取 <code>Bs</code> 时彻底避免 Bank Conflict。</p>
-<h3 id="完整源码srckernels7kernelresolvebankconflictscuh">完整源码：<code>src/kernels/7_kernel_resolve_bank_conflicts.cuh</code></h3>
-<pre><code class="hljs language-cpp"><span class="hljs-meta">#<span class="hljs-keyword">pragma</span> once</span>
-
-<span class="hljs-meta">#<span class="hljs-keyword">include</span> <span class="hljs-string">&lt;algorithm&gt;</span></span>
-<span class="hljs-meta">#<span class="hljs-keyword">include</span> <span class="hljs-string">&lt;cassert&gt;</span></span>
-<span class="hljs-meta">#<span class="hljs-keyword">include</span> <span class="hljs-string">&lt;cstdio&gt;</span></span>
-<span class="hljs-meta">#<span class="hljs-keyword">include</span> <span class="hljs-string">&lt;cstdlib&gt;</span></span>
-<span class="hljs-meta">#<span class="hljs-keyword">include</span> <span class="hljs-string">&lt;cublas_v2.h&gt;</span></span>
-<span class="hljs-meta">#<span class="hljs-keyword">include</span> <span class="hljs-string">&lt;cuda_runtime.h&gt;</span></span>
-
-<span class="hljs-meta">#<span class="hljs-keyword">define</span> CEIL_DIV(M, N) (((M) + (N)-1) / (N))</span>
-
-<span class="hljs-keyword">template</span> &lt;<span class="hljs-type">const</span> <span class="hljs-type">int</span> BM, <span class="hljs-type">const</span> <span class="hljs-type">int</span> BN, <span class="hljs-type">const</span> <span class="hljs-type">int</span> BK, <span class="hljs-type">const</span> <span class="hljs-type">int</span> TM, <span class="hljs-type">const</span> <span class="hljs-type">int</span> TN&gt;
-<span class="hljs-function">__global__ <span class="hljs-type">void</span> <span class="hljs-title">sgemmResolveBankConflicts</span><span class="hljs-params">(<span class="hljs-type">int</span> M, <span class="hljs-type">int</span> N, <span class="hljs-type">int</span> K, <span class="hljs-type">float</span> alpha,
-                                          <span class="hljs-type">float</span> *A, <span class="hljs-type">float</span> *B, <span class="hljs-type">float</span> beta,
-                                          <span class="hljs-type">float</span> *C)</span> </span>{
-  <span class="hljs-type">const</span> uint cRow = blockIdx.y;
-  <span class="hljs-type">const</span> uint cCol = blockIdx.x;
-
-  <span class="hljs-comment">// BN/TN are the number of threads to span a column</span>
-  <span class="hljs-type">const</span> <span class="hljs-type">int</span> threadCol = threadIdx.x % (BN / TN);
-  <span class="hljs-type">const</span> <span class="hljs-type">int</span> threadRow = threadIdx.x / (BN / TN);
-
-  <span class="hljs-comment">// allocate space for the current blocktile in smem</span>
-  __shared__ <span class="hljs-type">float</span> As[BM * BK];
-  __shared__ <span class="hljs-type">float</span> Bs[BK * BN];
-
-  <span class="hljs-comment">// Move blocktile to beginning of A&#x27;s row and B&#x27;s column</span>
-  A += cRow * BM * K;
-  B += cCol * BN;
-  C += cRow * BM * N + cCol * BN;
-
-  <span class="hljs-comment">// calculating the indices that this thread will load into SMEM</span>
-  <span class="hljs-comment">// we&#x27;ll load 128bit / 32bit = 4 elements per thread at each step</span>
-  <span class="hljs-type">const</span> uint innerRowA = threadIdx.x / (BK / <span class="hljs-number">4</span>);
-  <span class="hljs-type">const</span> uint innerColA = threadIdx.x % (BK / <span class="hljs-number">4</span>);
-  <span class="hljs-type">const</span> uint innerRowB = threadIdx.x / (BN / <span class="hljs-number">4</span>);
-  <span class="hljs-type">const</span> uint innerColB = threadIdx.x % (BN / <span class="hljs-number">4</span>);
-
-  <span class="hljs-comment">// allocate thread-local cache for results in registerfile</span>
-  <span class="hljs-type">float</span> threadResults[TM * TN] = {<span class="hljs-number">0.0</span>};
-  <span class="hljs-type">float</span> regM[TM] = {<span class="hljs-number">0.0</span>};
-  <span class="hljs-type">float</span> regN[TN] = {<span class="hljs-number">0.0</span>};
-
-  <span class="hljs-comment">// outer-most loop over block tiles</span>
-  <span class="hljs-keyword">for</span> (uint bkIdx = <span class="hljs-number">0</span>; bkIdx &lt; K; bkIdx += BK) {
-    <span class="hljs-comment">// populate the SMEM caches</span>
-    <span class="hljs-comment">// transpose A while loading it</span>
-    float4 tmp =
-        <span class="hljs-keyword">reinterpret_cast</span>&lt;float4 *&gt;(&amp;A[innerRowA * K + innerColA * <span class="hljs-number">4</span>])[<span class="hljs-number">0</span>];
-    As[(innerColA * <span class="hljs-number">4</span> + <span class="hljs-number">0</span>) * BM + innerRowA] = tmp.x;
-    As[(innerColA * <span class="hljs-number">4</span> + <span class="hljs-number">1</span>) * BM + innerRowA] = tmp.y;
-    As[(innerColA * <span class="hljs-number">4</span> + <span class="hljs-number">2</span>) * BM + innerRowA] = tmp.z;
-    As[(innerColA * <span class="hljs-number">4</span> + <span class="hljs-number">3</span>) * BM + innerRowA] = tmp.w;
-
-    <span class="hljs-comment">// &quot;linearize&quot; Bs while storing it</span>
-    tmp = <span class="hljs-keyword">reinterpret_cast</span>&lt;float4 *&gt;(&amp;B[innerRowB * N + innerColB * <span class="hljs-number">4</span>])[<span class="hljs-number">0</span>];
-    Bs[((innerColB % <span class="hljs-number">2</span>) * <span class="hljs-number">4</span> + innerRowB * <span class="hljs-number">8</span> + <span class="hljs-number">0</span>) * <span class="hljs-number">16</span> + innerColB / <span class="hljs-number">2</span>] = tmp.x;
-    Bs[((innerColB % <span class="hljs-number">2</span>) * <span class="hljs-number">4</span> + innerRowB * <span class="hljs-number">8</span> + <span class="hljs-number">1</span>) * <span class="hljs-number">16</span> + innerColB / <span class="hljs-number">2</span>] = tmp.y;
-    Bs[((innerColB % <span class="hljs-number">2</span>) * <span class="hljs-number">4</span> + innerRowB * <span class="hljs-number">8</span> + <span class="hljs-number">2</span>) * <span class="hljs-number">16</span> + innerColB / <span class="hljs-number">2</span>] = tmp.z;
-    Bs[((innerColB % <span class="hljs-number">2</span>) * <span class="hljs-number">4</span> + innerRowB * <span class="hljs-number">8</span> + <span class="hljs-number">3</span>) * <span class="hljs-number">16</span> + innerColB / <span class="hljs-number">2</span>] = tmp.w;
-    __syncthreads();
-
-    <span class="hljs-comment">// advance blocktile</span>
-    A += BK;     <span class="hljs-comment">// move BK columns to right</span>
-    B += BK * N; <span class="hljs-comment">// move BK rows down</span>
-
-    <span class="hljs-comment">// calculate per-thread results</span>
-    <span class="hljs-keyword">for</span> (uint dotIdx = <span class="hljs-number">0</span>; dotIdx &lt; BK; ++dotIdx) {
-      <span class="hljs-comment">// block into registers</span>
-      <span class="hljs-keyword">for</span> (uint i = <span class="hljs-number">0</span>; i &lt; TM; ++i) {
-        regM[i] = As[dotIdx * BM + threadRow * TM + i];
-      }
-      <span class="hljs-keyword">for</span> (uint i = <span class="hljs-number">0</span>; i &lt; TN; ++i) {
-        regN[i] = Bs[(dotIdx * <span class="hljs-number">8</span> + i) * <span class="hljs-number">16</span> + threadCol];
-      }
-      <span class="hljs-keyword">for</span> (uint resIdxM = <span class="hljs-number">0</span>; resIdxM &lt; TM; ++resIdxM) {
-        <span class="hljs-keyword">for</span> (uint resIdxN = <span class="hljs-number">0</span>; resIdxN &lt; TN; ++resIdxN) {
-          threadResults[resIdxM * TN + resIdxN] +=
-              regM[resIdxM] * regN[resIdxN];
-        }
-      }
-    }
-    __syncthreads();
-  }
-
-  <span class="hljs-comment">// write out the results</span>
-  <span class="hljs-keyword">for</span> (uint resIdxM = <span class="hljs-number">0</span>; resIdxM &lt; TM; resIdxM += <span class="hljs-number">1</span>) {
-    <span class="hljs-keyword">for</span> (uint resIdxN = <span class="hljs-number">0</span>; resIdxN &lt; TN; resIdxN += <span class="hljs-number">4</span>) {
-      <span class="hljs-comment">// load C vector into registers</span>
-      float4 tmp = <span class="hljs-keyword">reinterpret_cast</span>&lt;float4 *&gt;(
-          &amp;C[(threadRow * TM + resIdxM) * N + threadCol * TN + resIdxN])[<span class="hljs-number">0</span>];
-      <span class="hljs-comment">// perform GEMM update in reg</span>
-      tmp.x = alpha * threadResults[resIdxM * TN + resIdxN] + beta * tmp.x;
-      tmp.y = alpha * threadResults[resIdxM * TN + resIdxN + <span class="hljs-number">1</span>] + beta * tmp.y;
-      tmp.z = alpha * threadResults[resIdxM * TN + resIdxN + <span class="hljs-number">2</span>] + beta * tmp.z;
-      tmp.w = alpha * threadResults[resIdxM * TN + resIdxN + <span class="hljs-number">3</span>] + beta * tmp.w;
-      <span class="hljs-comment">// write back</span>
-      <span class="hljs-keyword">reinterpret_cast</span>&lt;float4 *&gt;(
-          &amp;C[(threadRow * TM + resIdxM) * N + threadCol * TN + resIdxN])[<span class="hljs-number">0</span>] =
-          tmp;
-    }
-  }
-}
-</code></pre>
-<h3 id="逐行源码解析与性能退化原因">逐行源码解析与性能退化原因</h3>
-<p>相较于 Kernel 6，Kernel 7 仅修改了 <code>Bs</code> 的<strong>写入端（第 55–59 行）</strong>和<strong>读取端（第 73–75 行）</strong>，<code>As</code> 与 <code>C</code> 的读写逻辑完全不变。</p>
-<ol>
-<li>
-<p><strong>索引重排的数学等价性（行内 $16 \times 8 \to 8 \times 16$ 转置）</strong>
-在默认配置 $BN = 128, TN = 8$ 下，每行有 $BN / TN = 16$ 个 <code>threadCol</code>（范围 $0\dots 15$），每个 <code>threadCol</code> 负责连续的 $TN = 8$ 列（即 $i \in [0, 7]$）。</p>
-<ul>
-<li>写入阶段：每个线程通过 <code>float4</code> 从全局内存加载 <code>B[r, c]</code>，其中行号 $r = \text{innerRowB} \in [0, 7]$，列号 $c = 4 \cdot \text{innerColB} + j$（$\text{innerColB} \in [0, 31],\; j \in \{0,1,2,3\}$）。</li>
-<li>将列号 $c$ 按 $TN = 8$ 拆分：
-\[\text{threadCol} = \left\lfloor \frac{c}{8} \right\rfloor = \left\lfloor \frac{4 \cdot \text{innerColB} + j}{8} \right\rfloor = \left\lfloor \frac{\text{innerColB}}{2} \right\rfloor\]
-\[i = c \bmod 8 = (\text{innerColB} \bmod 2) \cdot 4 + j\]</li>
-<li>代入第 56–59 行的写入下标，正好得到：
-\[\text{idx}_{\text{store}} = (r \cdot 8 + i) \cdot 16 + \text{threadCol}\]</li>
-<li>这与第 74 行读取下标 <code>Bs[(dotIdx * 8 + i) * 16 + threadCol]</code> 完全一致。逻辑上，Kernel 7 把 <code>Bs</code> 从 <code>[BK][BN/TN][TN]</code> = <code>[8][16][8]</code> 重排成了 <code>[BK][TN][BN/TN]</code> = <code>[8][8][16]</code>。</li>
-<li><strong>硬编码局限</strong>：注意源码中直接写死了常量 <code>8</code> 和 <code>16</code>（分别对应 <code>TN</code> 和 <code>BN/TN</code>），因此当 $M < 128$ 或 $N < 128$（<code>runner.cu</code> 回退至 <code>BM = BN = 64</code>）时该映射甚至不再通用。</li>
-</ul>
-</li>
-<li>
-<p><strong>读取 <code>Bs</code> 确实实现了 0 Bank Conflict，但彻底失去了 <code>LDS.128</code></strong></p>
-<ul>
-<li>在固定 <code>dotIdx</code> 与 <code>i</code> 时，Warp 内 Lane $0\dots 15$ 的 <code>threadCol</code> 为 $0\dots 15$，访问 16 个连续 float（16 个互异 Bank），Lane $16\dots 31$ 访问与 Lane $0\dots 15$ <strong>完全相同的地址</strong>并触发硬件广播（Broadcast），因此读取 <code>Bs</code> 为 <strong>0-way Bank Conflict</strong>。</li>
-<li><strong>致命代价</strong>：对单个线程而言，<code>i</code> 与 <code>i+1</code> 在 <code>Bs</code> 中的地址跨度变成了 <strong>16 个 float（64 字节）</strong>，不再连续。编译器无法再将 <code>for (i = 0; i &lt; 8; ++i)</code> 合并为两条 128-bit <code>LDS.128</code> 指令，而是被迫生成 <strong>8 条独立的 32-bit 标量 <code>LDS</code> 指令</strong>——每个 <code>dotIdx</code> 步的 <code>Bs</code> 加载指令数暴涨 <strong>4 倍</strong>。</li>
-</ul>
-</li>
-<li>
-<p><strong>写入 <code>Bs</code> 不仅失去 <code>STS.128</code>，还新引入了 2-way 写冲突</strong></p>
-<ul>
-<li>在 Kernel 6 中，写入 <code>Bs</code> 是一条无冲突的 128-bit <code>STS.128</code> 指令。</li>
-<li>在 Kernel 7 中，由于 <code>tmp.x/y/z/w</code> 分散在跨度为 16 个 float 的位置上，写入被迫拆解为 <strong>4 条标量 <code>STS</code> 指令</strong>，并夹杂了额外的整数地址计算（<code>% 2</code>、<code>/ 2</code>、<code>* 4</code>、<code>* 16</code>）。</li>
-<li>更糟的是，检验同一 Warp（固定 <code>innerRowB = w</code>，<code>innerColB = l</code> $\in [0, 31]$）执行写入 <code>tmp.x</code> 时的 Bank 编号：
-\[\text{bank}(l) = \big(128w + 64(l \bmod 2) + \lfloor l/2 \rfloor\big) \bmod 32 = \lfloor l/2 \rfloor\]
-因为 $64 \equiv 0 \pmod{32}$，偶数 Lane $2k$ 与奇数 Lane $2k+1$ 映射到<strong>同一个 Bank $k$</strong>，却写入相差 64 个 float 的不同地址，反而从 Kernel 6 的 0 冲突退化成了 <strong>2-way 写冲突</strong>！</li>
-</ul>
-</li>
-<li>
-<p><strong>净性能反而下降 11.1%（18,237.3 $\to$ 16,213.4 GFLOP/s）</strong></p>
-<ul>
-<li>每次标量 <code>LDS</code> 仅用到 16/32 个 Bank（因为 Warp 内只有 16 个不同 <code>threadCol</code>），有效带宽仅 64 B/cycle——与 Kernel 6 中带有 2-way 冲突的 <code>LDS.128</code>（同样 16/32 Bank 活跃，64 B/cycle）并无带宽优势，却使 MIO（Memory I/O）指令队列的 <code>LDS</code>/<code>STS</code> 指令发射数量激增，加剧了指令发射与 MIO 队列节流开销。</li>
-</ul>
-</li>
-</ol>
-<hr>
+      <article class="prose"><p>在 Part 7 中，Kernel 7 尝试用线性化布局重排 <code>Bs</code> 虽然消除了读取侧的 Bank Conflict，却同时彻底摧毁了 <code>LDS.128</code> / <code>STS.128</code> 指令生成并引入了新的 2-way 写冲突，实测性能跌至 16,213.4 GFLOP/s。因此，在 <strong>Kernel 8（<code>8_kernel_bank_extra_col.cuh</code>）</strong> 中，Simon Boehm 转而测试教科书上经典的<strong>额外列填充（Extra-Col Padding）</strong>方案，并附带了离线模拟脚本 <strong><code>scripts/bank_calc.py</code></strong>。</p>
+<p>结果与 Kernel 7 相似：在 RTX A6000（$4096 \times 4096$ FP32）上，Kernel 8 实测吞吐量为 <strong>16,459.2 GFLOP/s（70.8% cuBLAS）</strong>，比 Kernel 7 略高 246 GFLOP/s，但仍比 Kernel 6（18,237.3 GFLOP/s）落后 <strong>9.7%</strong>。下面完整呈现上游源码与实验结论。</p>
 <h2 id="kernel-88kernelbankextracolcuhextracols-列填充法">Kernel 8：<code>8_kernel_bank_extra_col.cuh</code>（<code>extraCols</code> 列填充法）</h2>
 <p>在 Kernel 7 失败后，Simon Boehm 尝试了教科书上另一种常见的消除 Bank Conflict 手段：为共享内存数组 <code>Bs</code> 的每一行增加额外填充列（Padding），即设置 <code>const int extraCols = 5</code>，将 <code>Bs</code> 的行宽从 <code>BN</code>（128）拉长到 <code>BN + extraCols</code>（133），期望通过与 32 互质的行跨度错开相邻行的 Bank 映射，同时保留 <code>regN[i]</code> 沿列方向连续访问的结构。</p>
 <h3 id="完整源码srckernels8kernelbankextracolcuh">完整源码：<code>src/kernels/8_kernel_bank_extra_col.cuh</code></h3>
@@ -367,7 +172,7 @@
   }
 }
 </code></pre>
-<h3 id="逐行源码解析与性能退化原因-2">逐行源码解析与性能退化原因</h3>
+<h3 id="逐行源码解析与性能退化原因">逐行源码解析与性能退化原因</h3>
 <p>Kernel 8 在 <code>Bs</code> 声明与读写中引入了 <code>extraCols = 5</code>（第 25–26 行、56–60 行、74 行），但这带来了三个直接问题：</p>
 <ol>
 <li>
@@ -514,15 +319,15 @@ printBankConflicts(banks_one_extra, <span class="hljs-number">33</span>)
 </tr>
 </tbody>
 </table></div>
-<p>这一对照实验为后续优化指明了清晰方向：<strong>不要为了消灭单个 Profiler 警告而牺牲 128-bit 向量化指令与 MIO 发射效率。</strong> 真正既能维持 <code>LDS.128</code> / <code>STS.128</code> 又能提升计算访存比的路线，是下一章的<strong>超参数自动调优（Kernel 9）</strong>以及将线程布局提升到 Warp 层次的 <strong>Warptiling（Kernel 10）</strong>。</p>
+<p>这一对照实验为后续优化指明了清晰方向：<strong>不要为了消灭单个 Profiler 警告而牺牲 128-bit 向量化指令与 MIO 发射效率。</strong> 真正既能维持 <code>LDS.128</code> / <code>STS.128</code> 又能提升计算访存比的路线，是 <strong>Part 9：超参数自动调优（Kernel 9）</strong> 以及 <strong>Part 10：Warptiling（Kernel 10）</strong>。</p>
 </article>
       
       <nav class="chapter-pager" aria-label="章节导航">
-        <a class="pager-card prev" href="../k6-vectorize/"><span class="pager-dir">← 上一章 (Part 6)</span><span class="pager-title">K6：float4 向量化与转置</span></a>
-        <a class="pager-card next" href="../k9-autotuning/"><span class="pager-dir">下一章 (Part 8) →</span><span class="pager-title">K9：模板化自动调优</span></a>
+        <a class="pager-card prev" href="../k7-bank-conflicts/"><span class="pager-dir">← 上一章 (Part 7)</span><span class="pager-title">K7：Bank Conflict 线性化</span></a>
+        <a class="pager-card next" href="../k9-autotuning/"><span class="pager-dir">下一章 (Part 9) →</span><span class="pager-title">K9：模板化自动调优</span></a>
       </nav>
     </main>
-    <aside class="toc-sidebar" aria-label="本页目录"><div class="toc-title">本页目录</div><ul class="toc-list"><li class="toc-h2"><a href="#kernel-77kernelresolvebankconflictscuh线性化-bs-布局">Kernel 7：7_kernel_resolve_bank_conflicts.cuh（线性化 Bs 布局）</a></li><li class="toc-h3"><a href="#完整源码srckernels7kernelresolvebankconflictscuh">完整源码：src/kernels/7_kernel_resolve_bank_conflicts.cuh</a></li><li class="toc-h3"><a href="#逐行源码解析与性能退化原因">逐行源码解析与性能退化原因</a></li><li class="toc-h2"><a href="#kernel-88kernelbankextracolcuhextracols-列填充法">Kernel 8：8_kernel_bank_extra_col.cuh（extraCols 列填充法）</a></li><li class="toc-h3"><a href="#完整源码srckernels8kernelbankextracolcuh">完整源码：src/kernels/8_kernel_bank_extra_col.cuh</a></li><li class="toc-h3"><a href="#逐行源码解析与性能退化原因-2">逐行源码解析与性能退化原因</a></li><li class="toc-h2"><a href="#辅助脚本scriptsbankcalcpybank-conflict-离线计算脚本">辅助脚本：scripts/bank_calc.py（Bank Conflict 离线计算脚本）</a></li><li class="toc-h3"><a href="#完整源码scriptsbankcalcpy">完整源码：scripts/bank_calc.py</a></li><li class="toc-h3"><a href="#脚本机制解析与细节勘误">脚本机制解析与细节勘误</a></li><li class="toc-h2"><a href="#总结对比kernel-6-vs-kernel-7-vs-kernel-8">总结对比：Kernel 6 vs Kernel 7 vs Kernel 8</a></li></ul></aside>
+    <aside class="toc-sidebar" aria-label="本页目录"><div class="toc-title">本页目录</div><ul class="toc-list"><li class="toc-h2"><a href="#kernel-88kernelbankextracolcuhextracols-列填充法">Kernel 8：8_kernel_bank_extra_col.cuh（extraCols 列填充法）</a></li><li class="toc-h3"><a href="#完整源码srckernels8kernelbankextracolcuh">完整源码：src/kernels/8_kernel_bank_extra_col.cuh</a></li><li class="toc-h3"><a href="#逐行源码解析与性能退化原因">逐行源码解析与性能退化原因</a></li><li class="toc-h2"><a href="#辅助脚本scriptsbankcalcpybank-conflict-离线计算脚本">辅助脚本：scripts/bank_calc.py（Bank Conflict 离线计算脚本）</a></li><li class="toc-h3"><a href="#完整源码scriptsbankcalcpy">完整源码：scripts/bank_calc.py</a></li><li class="toc-h3"><a href="#脚本机制解析与细节勘误">脚本机制解析与细节勘误</a></li><li class="toc-h2"><a href="#总结对比kernel-6-vs-kernel-7-vs-kernel-8">总结对比：Kernel 6 vs Kernel 7 vs Kernel 8</a></li></ul></aside>
   </div>
   <div class="lightbox" id="imgLightbox" hidden><img id="lightboxImg" src="" alt="" /></div>
   <script src="../assets/app.js"></script>

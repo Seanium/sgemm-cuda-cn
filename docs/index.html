@@ -46,10 +46,12 @@
 <a class="nav-link" href="./k5-2d-blocktiling/"><span class="nav-part">P5</span><span>K5：2D Blocktiling</span></a>
 <a class="nav-link" href="./k6-vectorize/"><span class="nav-part">P6</span><span>K6：float4 向量化与转置</span></a>
 <div class="sidebar-group-title">进阶调优与前沿</div>
-<a class="nav-link" href="./k7-k8-bank-conflicts/"><span class="nav-part">P7</span><span>K7–K8：Bank Conflict 实测</span></a>
-<a class="nav-link" href="./k9-autotuning/"><span class="nav-part">P8</span><span>K9：模板化自动调优</span></a>
-<a class="nav-link" href="./k10-warptiling/"><span class="nav-part">P9</span><span>K10：Warptiling 三级分块</span></a>
-<a class="nav-link" href="./k11-k12-double-buffering/"><span class="nav-part">P10</span><span>K11–K12：双缓冲与前沿延伸</span></a></aside>
+<a class="nav-link" href="./k7-bank-conflicts/"><span class="nav-part">P7</span><span>K7：Bank Conflict 线性化</span></a>
+<a class="nav-link" href="./k8-bank-extra-col/"><span class="nav-part">P8</span><span>K8：Extra-Col 列填充与脚本</span></a>
+<a class="nav-link" href="./k9-autotuning/"><span class="nav-part">P9</span><span>K9：模板化自动调优</span></a>
+<a class="nav-link" href="./k10-warptiling/"><span class="nav-part">P10</span><span>K10：Warptiling 三级分块</span></a>
+<a class="nav-link" href="./k11-double-buffering/"><span class="nav-part">P11</span><span>K11：半块双缓冲与自动调优</span></a>
+<a class="nav-link" href="./k12-double-buffering-async/"><span class="nav-part">P12</span><span>K12：cp.async 与现代前沿</span></a></aside>
     <main class="article-wrap">
       <header class="chapter-header">
         <div class="chapter-kicker">Part 0 · 完整译文版</div>
@@ -212,7 +214,7 @@
 </tr>
 </tbody>
 </table></div>
-<div class="callout"><p><strong>关于 Kernel 编号顺序与 Kernel 12</strong>：<code>README.md</code> 表格按 4096×4096 实测 GFLOP/s 升序排列，因此 K7、K8、K11 排在 K6 之前。此外，仓库 <code>src/runner.cu</code> 中还包含实验性的 <strong>Kernel 12（<code>runSgemmDoubleBuffering2</code>）</strong>，它在 K10 Warptiling 的基础上进一步尝试双缓冲流水线，本中文站将在后续第 10 章（<code>K11–K12</code>）中完整剖析。</p>
+<div class="callout"><p><strong>关于 Kernel 编号顺序与 Kernel 12</strong>：<code>README.md</code> 表格按 4096×4096 实测 GFLOP/s 升序排列，因此 K7、K8、K11 排在 K6 之前。此外，仓库 <code>src/runner.cu</code> 中还包含实验性的 <strong>Kernel 12（<code>runSgemmDoubleBuffering2</code>）</strong>，它在 K10 Warptiling 的基础上进一步尝试 <code>cp.async</code> 双缓冲流水线，本中文站将在第 12 章（<code>Part 12</code>）中独立展开剖析。</p>
 </div>
 <h3 id="编译运行与-profiling-环境配置译自-readmemd">编译、运行与 Profiling 环境配置（译自 <code>README.md</code>）</h3>
 <ol>

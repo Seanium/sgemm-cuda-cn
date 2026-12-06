@@ -46,13 +46,15 @@
 <a class="nav-link" href="../k5-2d-blocktiling/"><span class="nav-part">P5</span><span>K5：2D Blocktiling</span></a>
 <a class="nav-link" href="../k6-vectorize/"><span class="nav-part">P6</span><span>K6：float4 向量化与转置</span></a>
 <div class="sidebar-group-title">进阶调优与前沿</div>
-<a class="nav-link" href="../k7-k8-bank-conflicts/"><span class="nav-part">P7</span><span>K7–K8：Bank Conflict 实测</span></a>
-<a class="nav-link" href="../k9-autotuning/"><span class="nav-part">P8</span><span>K9：模板化自动调优</span></a>
-<a class="nav-link active" href="../k10-warptiling/"><span class="nav-part">P9</span><span>K10：Warptiling 三级分块</span></a>
-<a class="nav-link" href="../k11-k12-double-buffering/"><span class="nav-part">P10</span><span>K11–K12：双缓冲与前沿延伸</span></a></aside>
+<a class="nav-link" href="../k7-bank-conflicts/"><span class="nav-part">P7</span><span>K7：Bank Conflict 线性化</span></a>
+<a class="nav-link" href="../k8-bank-extra-col/"><span class="nav-part">P8</span><span>K8：Extra-Col 列填充与脚本</span></a>
+<a class="nav-link" href="../k9-autotuning/"><span class="nav-part">P9</span><span>K9：模板化自动调优</span></a>
+<a class="nav-link active" href="../k10-warptiling/"><span class="nav-part">P10</span><span>K10：Warptiling 三级分块</span></a>
+<a class="nav-link" href="../k11-double-buffering/"><span class="nav-part">P11</span><span>K11：半块双缓冲与自动调优</span></a>
+<a class="nav-link" href="../k12-double-buffering-async/"><span class="nav-part">P12</span><span>K12：cp.async 与现代前沿</span></a></aside>
     <main class="article-wrap">
       <header class="chapter-header">
-        <div class="chapter-kicker">Part 9 · 交互精学版</div>
+        <div class="chapter-kicker">Part 10 · 交互精学版</div>
         <h1 class="chapter-title">Kernel 10：Warptiling（Block → Warp → Thread）逼近 cuBLAS</h1>
         <p class="chapter-subtitle">21,779 GFLOP/s（93.7% cuBLAS）：Warp Scheduler 映射、局部性层级与小矩阵 Split-K</p>
         <div class="chapter-meta">
@@ -471,8 +473,8 @@
 </article>
       
       <nav class="chapter-pager" aria-label="章节导航">
-        <a class="pager-card prev" href="../k9-autotuning/"><span class="pager-dir">← 上一章 (Part 8)</span><span class="pager-title">K9：模板化自动调优</span></a>
-        <a class="pager-card next" href="../k11-k12-double-buffering/"><span class="pager-dir">下一章 (Part 10) →</span><span class="pager-title">K11–K12：双缓冲与前沿延伸</span></a>
+        <a class="pager-card prev" href="../k9-autotuning/"><span class="pager-dir">← 上一章 (Part 9)</span><span class="pager-title">K9：模板化自动调优</span></a>
+        <a class="pager-card next" href="../k11-double-buffering/"><span class="pager-dir">下一章 (Part 11) →</span><span class="pager-title">K11：半块双缓冲与自动调优</span></a>
       </nav>
     </main>
     <aside class="toc-sidebar" aria-label="本页目录"><div class="toc-title">本页目录</div><ul class="toc-list"><li class="toc-h2"><a href="#1-微架构视角为什么两级分块会遇到天花板">1. 微架构视角：为什么两级分块会遇到天花板？</a></li><li class="toc-h2"><a href="#2-三级分块几何方程与坐标映射推导">2. 三级分块几何方程与坐标映射推导</a></li><li class="toc-h3"><a href="#21-三级守恒方程推导">2.1 三级守恒方程推导</a></li><li class="toc-h3"><a href="#22-两组最优超参的实战几何推演a6000-vs-a100">2.2 两组最优超参的实战几何推演（A6000 vs A100）</a></li><li class="toc-h2"><a href="#3-算术强度smem-bank-广播与-occupancy-量化推导">3. 算术强度、SMEM Bank 广播与 Occupancy 量化推导</a></li><li class="toc-h3"><a href="#31-两级存储墙的算术强度arithmetic-intensity">3.1 两级存储墙的算术强度（Arithmetic Intensity）</a></li><li class="toc-h3"><a href="#32-warp-内-smem-32-bank-广播与访存分析">3.2 Warp 内 SMEM 32-Bank 广播与访存分析</a></li><li class="toc-h3"><a href="#33-ga102rtx-a6000sm-占用率occupancy精确核算">3.3 GA102（RTX A6000）SM 占用率（Occupancy）精确核算</a></li><li class="toc-h3"><a href="#kernel-9-vs-kernel-10-vs-cublas-全维度对比rtx-a600040964096">Kernel 9 vs Kernel 10 vs cuBLAS 全维度对比（RTX A6000，4096×4096）</a></li><li class="toc-h2"><a href="#4-gmem-向量化搬运写回合并与-autotuner-约束解析">4. GMEM 向量化搬运、写回合并与 Autotuner 约束解析</a></li><li class="toc-h3"><a href="#41-wtloadfromgmem-的-128-bit-合并访存校验">4.1 wt::loadFromGmem 的 128-bit 合并访存校验</a></li><li class="toc-h3"><a href="#42-epilogue-写回与-kernel10autotunersh-的-10-条约束方程">4.2 Epilogue 写回与 kernel_10_autotuner.sh 的 10 条约束方程</a></li><li class="toc-h2"><a href="#5-多尺寸矩阵性能鸿沟波次量化多内核分发与-split-k">5. 多尺寸矩阵性能鸿沟：波次量化、多内核分发与 Split-K</a></li><li class="toc-h3"><a href="#51-小矩阵-sm-利用率定量计算以-a100-108-sms-为例">5.1 小矩阵 SM 利用率定量计算（以 A100 108 SMs 为例）</a></li><li class="toc-h3"><a href="#52-解码-cublas-的运行时策略小分块sliced-k-与-split-k">5.2 解码 cuBLAS 的运行时策略：小分块、Sliced-K 与 Split-K</a></li><li class="toc-h2"><a href="#6-负结果复盘为什么-threadblock-swizzling-在本内核中无效">6. 负结果复盘：为什么 Threadblock Swizzling 在本内核中无效？</a></li><li class="toc-h2"><a href="#7-承上启下为什么将-bk-循环外置为双缓冲铺平道路">7. 承上启下：为什么将 BK 循环外置为双缓冲铺平道路？</a></li></ul></aside>

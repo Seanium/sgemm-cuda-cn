@@ -46,10 +46,12 @@
 <a class="nav-link" href="../k5-2d-blocktiling/"><span class="nav-part">P5</span><span>K5：2D Blocktiling</span></a>
 <a class="nav-link active" href="../k6-vectorize/"><span class="nav-part">P6</span><span>K6：float4 向量化与转置</span></a>
 <div class="sidebar-group-title">进阶调优与前沿</div>
-<a class="nav-link" href="../k7-k8-bank-conflicts/"><span class="nav-part">P7</span><span>K7–K8：Bank Conflict 实测</span></a>
-<a class="nav-link" href="../k9-autotuning/"><span class="nav-part">P8</span><span>K9：模板化自动调优</span></a>
-<a class="nav-link" href="../k10-warptiling/"><span class="nav-part">P9</span><span>K10：Warptiling 三级分块</span></a>
-<a class="nav-link" href="../k11-k12-double-buffering/"><span class="nav-part">P10</span><span>K11–K12：双缓冲与前沿延伸</span></a></aside>
+<a class="nav-link" href="../k7-bank-conflicts/"><span class="nav-part">P7</span><span>K7：Bank Conflict 线性化</span></a>
+<a class="nav-link" href="../k8-bank-extra-col/"><span class="nav-part">P8</span><span>K8：Extra-Col 列填充与脚本</span></a>
+<a class="nav-link" href="../k9-autotuning/"><span class="nav-part">P9</span><span>K9：模板化自动调优</span></a>
+<a class="nav-link" href="../k10-warptiling/"><span class="nav-part">P10</span><span>K10：Warptiling 三级分块</span></a>
+<a class="nav-link" href="../k11-double-buffering/"><span class="nav-part">P11</span><span>K11：半块双缓冲与自动调优</span></a>
+<a class="nav-link" href="../k12-double-buffering-async/"><span class="nav-part">P12</span><span>K12：cp.async 与现代前沿</span></a></aside>
     <main class="article-wrap">
       <header class="chapter-header">
         <div class="chapter-kicker">Part 6 · 完整译文版</div>
@@ -300,7 +302,7 @@ Bs[innerRowB * BN + innerColB * <span class="hljs-number">4</span> + <span class
       <section class="endnotes-section" id="footnotes"><h2>本节注释</h2><ol><li id="fn-1">原文此处附有 Godbolt 汇编对比链接（Compiler Explorer），展示了将 <code>As</code> 转置后，内层循环从 <code>As</code> 加载至寄存器阵列 <code>regM</code> 的 SASS 指令由原先的多条 32-bit <code>LDS</code> 变更为 128-bit 向量加载指令 <code>LDS.128</code>。 <a class="fn-back" href="#fnref-1">↩ 返回正文</a></li><li id="fn-2">原文此处附有完整 Kernel 6 的 Godbolt 链接，用于查看 <code>reinterpret_cast&lt;float4 *&gt;</code> 生成的 <code>LDG.E.128</code>、<code>STG.E.128</code> 与 <code>LDS.128</code> 等 SASS 汇编指令。 <a class="fn-back" href="#fnref-2">↩ 返回正文</a></li><li id="fn-3">可以将其与共享内存（SMEM）加载作对比：在 SMEM 中编译器能够自动生成向量化加载指令（无需 <code>reinterpret_cast</code>），因为共享内存是由编译器而非用户代码管理的，编译器可以静态确定其起始地址与步长均满足 128-bit 对齐。 <a class="fn-back" href="#fnref-3">↩ 返回正文</a></li><li id="fn-4">注：原文撰写阶段在 RTX A6000 上记录为约 19 TFLOP/s；在仓库 <code>README.md</code> 最终统一口径的 $4096 \times 4096 \times 4096$ FP32 基准测试表中，Kernel 6 实测为 <strong>18,237.3 GFLOP/s（18.24 TFLOP/s）</strong>，达到 cuBLAS（<code>23,249.6 GFLOP/s</code>）的 <strong>78.4%</strong>，相较 Kernel 5（<code>15,971.7 GFLOP/s</code>，68.7% cuBLAS）提升了 <strong>+14.2%</strong>。 <a class="fn-back" href="#fnref-4">↩ 返回正文</a></li></ol></section>
       <nav class="chapter-pager" aria-label="章节导航">
         <a class="pager-card prev" href="../k5-2d-blocktiling/"><span class="pager-dir">← 上一章 (Part 5)</span><span class="pager-title">K5：2D Blocktiling</span></a>
-        <a class="pager-card next" href="../k7-k8-bank-conflicts/"><span class="pager-dir">下一章 (Part 7) →</span><span class="pager-title">K7–K8：Bank Conflict 实测</span></a>
+        <a class="pager-card next" href="../k7-bank-conflicts/"><span class="pager-dir">下一章 (Part 7) →</span><span class="pager-title">K7：Bank Conflict 线性化</span></a>
       </nav>
     </main>
     <aside class="toc-sidebar" aria-label="本页目录"><div class="toc-title">本页目录</div><ul class="toc-list"><li class="toc-h2"><a href="#kernel-6向量化-smem-与-gmem-访存">Kernel 6：向量化 SMEM 与 GMEM 访存</a></li><li class="toc-h2"><a href="#上游完整源码srckernels6kernelvectorizecuh">上游完整源码：src/kernels/6_kernel_vectorize.cuh</a></li><li class="toc-h3"><a href="#配套启动配置摘自-srcrunnercu">配套启动配置（摘自 src/runner.cu）</a></li><li class="toc-h2"><a href="#源码逐段工程注解">源码逐段工程注解</a></li><li class="toc-h2"><a href="#基准性能对照rtx-a60004096-times-4096-times-4096-fp32">基准性能对照（RTX A6000，$4096 \times 4096 \times 4096$ FP32）</a></li></ul></aside>

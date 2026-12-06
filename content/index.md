@@ -49,7 +49,7 @@
 
 <div markdown="1" class="callout">
 
-**关于 Kernel 编号顺序与 Kernel 12**：`README.md` 表格按 4096×4096 实测 GFLOP/s 升序排列，因此 K7、K8、K11 排在 K6 之前。此外，仓库 `src/runner.cu` 中还包含实验性的 **Kernel 12（`runSgemmDoubleBuffering2`）**，它在 K10 Warptiling 的基础上进一步尝试双缓冲流水线，本中文站将在后续第 10 章（`K11–K12`）中完整剖析。
+**关于 Kernel 编号顺序与 Kernel 12**：`README.md` 表格按 4096×4096 实测 GFLOP/s 升序排列，因此 K7、K8、K11 排在 K6 之前。此外，仓库 `src/runner.cu` 中还包含实验性的 **Kernel 12（`runSgemmDoubleBuffering2`）**，它在 K10 Warptiling 的基础上进一步尝试 `cp.async` 双缓冲流水线，本中文站将在第 12 章（`Part 12`）中独立展开剖析。
 
 </div>
 

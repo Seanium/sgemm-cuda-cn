@@ -8,10 +8,12 @@
     { id: 4, name: 'K4: 1D Blocktiling', gflops: 8474.7, pct: 36.5, url: 'k4-1d-blocktiling/', note: '每线程算 TM=8 个结果，大幅削减 SMEM 访存比例（+2.8x）' },
     { id: 5, name: 'K5: 2D Blocktiling', gflops: 15971.7, pct: 68.7, url: 'k5-2d-blocktiling/', note: '每线程算 TM×TN=8×8=64 个输出，寄存器外积复用（+1.9x）' },
     { id: 6, name: 'K6: float4 Vectorize', gflops: 18237.3, pct: 78.4, url: 'k6-vectorize/', note: '128-bit 向量化加载 LDG.128/LDS.128 + As 转置存储' },
-    { id: 7, name: 'K7–K8: Bank Conflict', gflops: 16200.0, pct: 69.7, url: 'k7-k8-bank-conflicts/', note: '消除 Bank Conflict 但破坏向量化/增加指令开销的负优化复盘' },
+    { id: 7, name: 'K7: Linearize', gflops: 16213.4, pct: 69.7, url: 'k7-bank-conflicts/', note: '线性化重写消除读取冲突，但丧失 LDS.128 并新增写冲突' },
+    { id: 8, name: 'K8: Extra-Col', gflops: 16459.2, pct: 70.8, url: 'k8-bank-extra-col/', note: 'extraCols=5 填充破坏 16B 对齐，产生 4-way 写冲突且未消除同行冲突' },
     { id: 9, name: 'K9: Autotuning', gflops: 19721.0, pct: 84.8, url: 'k9-autotuning/', note: '模板参数搜索最佳 BM/BN/BK/TM/TN，压榨寄存器与占用率平衡' },
     { id: 10, name: 'K10: Warptiling', gflops: 21779.3, pct: 93.7, url: 'k10-warptiling/', note: 'Block → Warp → Thread 三级分块 + 局部性最优映射' },
-    { id: 11, name: 'K11–K12: Double Buffering', gflops: 22100.0, pct: 95.0, url: 'k11-k12-double-buffering/', note: '双缓冲计算/搬运重叠探索与 CUTLASS/Tensor Core 架构边界' }
+    { id: 11, name: 'K11: Double Buffering', gflops: 17278.3, pct: 74.3, url: 'k11-double-buffering/', note: '半块 Warp 分工双缓冲：三阶段屏障与寄存器膨胀导致性能回落' },
+    { id: 12, name: 'K12: cp.async Pipeline', gflops: 0, pct: 0, url: 'k12-double-buffering-async/', note: 'cuda::memcpy_async 异步双缓冲原型，揭示现代 CUTLASS / Tensor Core 演进路径' }
   ];
 
   const REGISTRY = {
@@ -22,16 +24,16 @@
         el.innerHTML = `
           <div class="w-header">
             <div class="w-title">交互天梯 · 12 个 CUDA SGEMM Kernel 性能跃迁（RTX A6000, 4096³ FP32）</div>
-            <span class="w-badge">${cur.gflops.toLocaleString()} GFLOP/s (${cur.pct}% cuBLAS)</span>
+            <span class="w-badge">${cur.gflops > 0 ? `${cur.gflops.toLocaleString()} GFLOP/s (${cur.pct}% cuBLAS)` : '异步原型（未入榜基准表）'}</span>
           </div>
           <div style="display:flex;flex-direction:column;gap:0.42rem;margin:0.65rem 0;">
             ${KERNELS.map(k => `
-              <button type="button" data-kid="${k.id}" style="display:grid;grid-template-columns:155px 1fr 96px;align-items:center;gap:0.6rem;padding:0.35rem 0.5rem;border-radius:6px;border:1px solid ${k.id===selected?'var(--primary)':'var(--border)'};background:${k.id===selected?'var(--primary-soft)':'var(--bg)'};cursor:pointer;text-align:left;color:var(--text);">
+              <button type="button" data-kid="${k.id}" style="display:grid;grid-template-columns:165px 1fr 96px;align-items:center;gap:0.6rem;padding:0.35rem 0.5rem;border-radius:6px;border:1px solid ${k.id===selected?'var(--primary)':'var(--border)'};background:${k.id===selected?'var(--primary-soft)':'var(--bg)'};cursor:pointer;text-align:left;color:var(--text);">
                 <span style="font-size:0.78rem;font-weight:700;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">${k.name}</span>
                 <span style="display:block;height:14px;background:var(--surface-2);border-radius:4px;overflow:hidden;">
                   <span style="display:block;height:100%;width:${Math.min(100, k.pct)}%;background:${k.id===0?'#10b981':'var(--primary)'};border-radius:4px;"></span>
                 </span>
-                <span style="font-family:var(--font-mono);font-size:0.74rem;text-align:right;color:var(--text-muted);">${k.pct.toFixed(1)}%</span>
+                <span style="font-family:var(--font-mono);font-size:0.74rem;text-align:right;color:var(--text-muted);">${k.gflops > 0 ? `${k.pct.toFixed(1)}%` : 'Prototype'}</span>
               </button>
             `).join('')}
           </div>

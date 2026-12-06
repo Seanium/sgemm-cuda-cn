@@ -17,10 +17,12 @@ export const CHAPTERS = [
   { file: 'k4-1d-blocktiling.md',       slug: 'k4-1d-blocktiling',        part: 'Part 4',  short: 'K4：1D Blocktiling',        title: 'Kernel 4：1D Blocktiling、编译器优化与算术强度跃升',            subtitle: '8,474 GFLOP/s（36.5% cuBLAS）：单线程多输出寄存器复用、MIO Stall 缓解与循环展开', group: '分块与向量化' },
   { file: 'k5-2d-blocktiling.md',       slug: 'k5-2d-blocktiling',        part: 'Part 5',  short: 'K5：2D Blocktiling',        title: 'Kernel 5：2D Blocktiling 与寄存器外积算术强度最大化',           subtitle: '15,971 GFLOP/s（68.7% cuBLAS）：8×8 寄存器累加阵列如何将访存/计算比压至极致', group: '分块与向量化' },
   { file: 'k6-vectorize.md',            slug: 'k6-vectorize',             part: 'Part 6',  short: 'K6：float4 向量化与转置',   title: 'Kernel 6：float4（128-bit）向量化访存与共享内存 A 矩阵转置',    subtitle: '18,237 GFLOP/s（78.4% cuBLAS）：LDG.E.128 / LDS.128 指令生成与寄存器加载对齐', group: '分块与向量化' },
-  { file: 'k7-k8-bank-conflicts.md',    slug: 'k7-k8-bank-conflicts',     part: 'Part 7',  short: 'K7–K8：Bank Conflict 实测', title: 'Kernel 7 & 8：Shared Memory Bank Conflict 消除与 bank_calc.py', subtitle: 'Linearize（K7）vs Extra-Col Padding（K8）：为何消除 Bank Conflict 反而变慢的工程复盘', group: '进阶调优与前沿' },
-  { file: 'k9-autotuning.md',           slug: 'k9-autotuning',            part: 'Part 8',  short: 'K9：模板化自动调优',        title: 'Kernel 9：CUDA 模板参数化与自动化超参搜索（Autotuning）',       subtitle: '19,721 GFLOP/s（84.8% cuBLAS）：BM/BN/BK/TM/TN 搜索空间、寄存器溢出边界与搜索脚本', group: '进阶调优与前沿' },
-  { file: 'k10-warptiling.md',          slug: 'k10-warptiling',           part: 'Part 9',  short: 'K10：Warptiling 三级分块',  title: 'Kernel 10：Warptiling（Block → Warp → Thread）逼近 cuBLAS',     subtitle: '21,779 GFLOP/s（93.7% cuBLAS）：Warp Scheduler 映射、局部性层级与小矩阵 Split-K', group: '进阶调优与前沿' },
-  { file: 'k11-k12-double-buffering.md',slug: 'k11-k12-double-buffering', part: 'Part 10', short: 'K11–K12：双缓冲与前沿延伸', title: 'Kernel 11 & 12：双缓冲流水线、cuBLAS 边界与 CUTLASS / Tensor Core', subtitle: '从同步双缓冲、cp.async 软件流水到 Tensor Core MMA 与现代 Hopper/Blackwell SGEMM', group: '进阶调优与前沿' }
+  { file: 'k7-bank-conflicts.md',        slug: 'k7-bank-conflicts',        part: 'Part 7',  short: 'K7：Bank Conflict 线性化',   title: 'Kernel 7：Shared Memory Bank Conflict 线性化消除与负优化剖析',   subtitle: '16,213.4 GFLOP/s（69.7% cuBLAS）：为何 0 冲突的 Bs 线性重排反而落后 K6 11.1%', group: '进阶调优与前沿' },
+  { file: 'k8-bank-extra-col.md',        slug: 'k8-bank-extra-col',        part: 'Part 8',  short: 'K8：Extra-Col 列填充与脚本', title: 'Kernel 8：Shared Memory Extra-Col 填充实验与 bank_calc.py',      subtitle: '16,459.2 GFLOP/s（70.8% cuBLAS）：133 列跨度如何破坏 16B 对齐与引发 4-way 写冲突', group: '进阶调优与前沿' },
+  { file: 'k9-autotuning.md',            slug: 'k9-autotuning',            part: 'Part 9',  short: 'K9：模板化自动调优',        title: 'Kernel 9：CUDA 模板参数化与自动化超参搜索（Autotuning）',       subtitle: '19,721 GFLOP/s（84.8% cuBLAS）：BM/BN/BK/TM/TN 搜索空间、寄存器溢出边界与搜索脚本', group: '进阶调优与前沿' },
+  { file: 'k10-warptiling.md',           slug: 'k10-warptiling',           part: 'Part 10', short: 'K10：Warptiling 三级分块',  title: 'Kernel 10：Warptiling（Block → Warp → Thread）逼近 cuBLAS',     subtitle: '21,779 GFLOP/s（93.7% cuBLAS）：Warp Scheduler 映射、局部性层级与小矩阵 Split-K', group: '进阶调优与前沿' },
+  { file: 'k11-double-buffering.md',     slug: 'k11-double-buffering',     part: 'Part 11', short: 'K11：半块双缓冲与自动调优',  title: 'Kernel 11：半块 Warp 分工双缓冲与自动调优脚本实战复盘',           subtitle: '17,278.3 GFLOP/s（74.3% cuBLAS）：三阶段屏障墙、寄存器并集膨胀与调度器饥饿剖析', group: '进阶调优与前沿' },
+  { file: 'k12-double-buffering-async.md',slug: 'k12-double-buffering-async',part: 'Part 12', short: 'K12：cp.async 与现代前沿',  title: 'Kernel 12：cuda::memcpy_async 双缓冲与 CUTLASS / Tensor Core 演进', subtitle: 'Ampere cp.async 异步流水、cuBLAS 100% 边界以及 Hopper TMA / WGMMA 与 Blackwell TMEM', group: '进阶调优与前沿' }
 ];
 
 const UPSTREAM_REPO = 'https://github.com/siboehm/SGEMM_CUDA';
@@ -120,7 +122,7 @@ function processChapterContent(rawBody, assetPrefix, mdEngine) {
   const stashBlock = (html) => { const id = blockStore.length; blockStore.push(html); return `\n\n<div data-stash="${id}"></div>\n\n`; };
   let text = rawBody;
 
-  text = text.replace(/!\[([^\]]*)\]\((\/?assets\/[^)]+)\)/g, (_, alt, p) => {
+  text = text.replace(/!\[((?:[^\[\]]|\[[^\]]*\])*)\]\((\/?assets\/[^)]+)\)/g, (_, alt, p) => {
     const clean = p.replace(/^\/+/, '');
     const encoded = clean.split('/').map(seg => encodeURIComponent(decodeURIComponent(seg))).join('/');
     const capHtml = alt ? renderInlineProtected(alt, mdEngine) : '';
@@ -281,7 +283,18 @@ function buildPageHtml(ch, idx, rendered, edition) {
 </html>`;
 }
 
+function pruneStaleDirs(dir, validNames, preserve = new Set()) {
+  if (!fs.existsSync(dir)) return;
+  for (const ent of fs.readdirSync(dir, { withFileTypes: true })) {
+    if (!ent.isDirectory() || preserve.has(ent.name)) continue;
+    if (!validNames.has(ent.name)) fs.rmSync(path.join(dir, ent.name), { recursive: true, force: true });
+  }
+}
+
 function build() {
+  const validSlugs = new Set(CHAPTERS.filter(c => c.slug).map(c => c.slug));
+  pruneStaleDirs(OUT_DIR, validSlugs, new Set(['assets', 'guide']));
+  pruneStaleDirs(path.join(OUT_DIR, 'guide'), validSlugs, new Set(['assets']));
   fs.mkdirSync(path.join(OUT_DIR, 'assets'), { recursive: true });
   fs.copyFileSync(path.join(SRC_DIR, 'styles.css'), path.join(OUT_DIR, 'assets', 'styles.css'));
   fs.copyFileSync(path.join(SRC_DIR, 'app.js'), path.join(OUT_DIR, 'assets', 'app.js'));
