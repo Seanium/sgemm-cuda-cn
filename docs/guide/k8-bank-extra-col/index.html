@@ -63,137 +63,469 @@
           <a href="../../k8-bank-extra-col/">切换至完整译文版 →</a>
         </div>
       </header>
-      <article class="prose"><p>如果像 Kernel 7 那样重排共享内存布局会丢掉单线程 <code>float4</code> 连续性，那么直接在每行末尾增加无用填充列（Extra-Col Padding）——像经典矩阵转置教材里做的那样——能保住 128-bit 向量化访存吗？<strong>Kernel 8（<code>8_kernel_bank_extra_col.cuh</code>）</strong> 在 RTX A6000 上实测跑出了 <strong>16,459.2 GFLOP/s（-9.7% vs Kernel 6）</strong>，再次给出了否定的工程答案。</p>
-<p>本章配备交互式 32-Bank 模拟器，以严格的数论推导证明 <strong>“奇偶对齐互斥定理”</strong>，剖析 Kernel 8 <code>extraCols = 5</code> 触发的三重微架构陷阱，并引出现代 CUTLASS 在不牺牲 <code>LDS.128</code> 的前提下实现零冲突的工业级解法。</p>
-<hr>
-<h2 id="1-交互实验32-bank-模映射与-padding-对齐的根本矛盾">1. 交互实验：32-Bank 模映射与 Padding 对齐的根本矛盾</h2>
-<p>在剖析 Kernel 7 与 Kernel 8 的具体代码前，先用下面的交互模拟器动手测试经典 <strong>Extra-Col Padding</strong> 在 32-Bank 硬件上的数论制约：</p>
-<div data-widget="sgemm-bank-sim"></div>
-<p>建议在上方模拟器中依次验证以下三组参数，观察“冲突路数”与“128-bit 向量化对齐”两个 KPI 指标之间的互斥关系：</p>
-<ol>
-<li><strong>基线（Stride = <code>32</code> 或 <code>128</code>，Padding = <code>+0</code>）</strong>：有效跨度满足 <code>eff % 4 == 0</code>（<code>float4</code> 对齐 ✓），但 $\gcd(128, 32) = 32$，跨行访问全部撞进 Bank 0（<strong>32-way 冲突</strong>）。</li>
-<li><strong>奇数填充（Stride = <code>128</code>，Padding = <code>+1</code> 或 <code>+3</code>）</strong>：有效跨度为 <code>129</code> 或 <code>131</code>，与 32 互质（$\gcd = 1$），跨行冲突立刻降至 <strong>1-way（零冲突，命中 32/32 Bank）</strong>——但注意右侧 KPI 立刻标红：<strong>破坏 <code>float4</code> 128-bit 对齐 ✗</strong>！</li>
-<li><strong>4 倍数填充（Stride = <code>128</code>，Padding = <code>+4</code>）</strong>：有效跨度为 <code>132</code>，保持了 <code>132 % 4 == 0</code>（<code>float4</code> 对齐 ✓），但因为 132 仍是 4 的倍数，最大公约数 $\gcd(132, 32) = 4$，全 32 行跨行访问仍残留 4-way 冲突（不过对仅需错开奇偶 2 路的 <code>As</code> 转置写已足够完美，后文详述）。</li>
-</ol>
-<div class="callout takeaway"><p><strong>奇偶互斥定理（Padding vs <code>float4</code> Alignment）</strong></p>
-<p>若要求任意行首地址均满足 128-bit（16 字节）对齐，有效行跨度 $S_{\text{eff}} = \text{Stride} + \text{Pad}$ 必须是 4 的倍数（$4 \mid S_{\text{eff}}$）；但若要求跨步 1 的 32 路列访问完全无冲突，则必须满足 $\gcd(S_{\text{eff}}, 32) = 1$（即 $S_{\text{eff}}$ 必须为奇数）。<strong>$4 \mid S_{\text{eff}}$ 与 $2 \nmid S_{\text{eff}}$ 在整数域中不可兼得</strong>——这就是朴素奇数 Padding（如 K8 的 <code>extraCols = 5</code>）必然破坏向量化访存的数学根源。</p>
-</div>
-<hr>
-<h2 id="2-kernel-8-深度剖析extracols-5-的三重微架构陷阱">2. Kernel 8 深度剖析：<code>extraCols = 5</code> 的三重微架构陷阱</h2>
-<p>Kernel 8（<code>8_kernel_bank_extra_col.cuh</code>）在 <code>Bs</code> 每行末尾填充了 <code>extraCols = 5</code> 个无用 <code>float</code>，行宽变为 $BN + 5 = 133$：</p>
-<pre><code class="hljs language-cpp"><span class="hljs-type">const</span> <span class="hljs-type">int</span> extraCols = <span class="hljs-number">5</span>;
-__shared__ <span class="hljs-type">float</span> Bs[BK * (BN + extraCols)];
-<span class="hljs-comment">// 写入</span>
-Bs[innerRowB * (BN + extraCols) + innerColB * <span class="hljs-number">4</span> + j] = tmp.{x,y,z,w};
-<span class="hljs-comment">// 读取</span>
-regN[i] = Bs[dotIdx * (BN + extraCols) + threadCol * TN + i];
-</code></pre>
-<p>这一改动同时踩中了三个微架构陷阱：</p>
-<h3 id="陷阱一全-warp-公共常数无法消除行内冲突">陷阱一：全 Warp 公共常数无法消除行内冲突</h3>
-<p>观察读取端的模 32 映射：</p>
-<p>\[\text{bank}(\text{threadCol}) = \big(\underbrace{\text{dotIdx} \cdot 133}_{\text{Warp Uniform 常数}} + \text{threadCol} \cdot 8 + i\big) \bmod 32\]</p>
-<p>在执行内层循环的第 <code>dotIdx</code> 步时，同一 Warp 的 32 个线程读取的是 <code>Bs</code> 的<strong>同一行</strong>，因此 <code>dotIdx * 133</code> 对 32 个线程来说是同一个常数 $C$。将所有线程的 Bank 编号统一加上常数 $C \pmod{32}$，并不会改变 <code>threadCol = k</code> 与 <code>threadCol = k + 4</code> 之间的相对差值：</p>
-<p>\[(C + 8(k+4) + i) - (C + 8k + i) = 32 \equiv 0 \pmod{32}\]</p>
-<p><strong>结论：<code>extraCols = 5</code> 对 <code>Bs</code> 读取的 Bank Conflict 消除效果为零！</strong></p>
-<h3 id="陷阱二133-不是-4-的倍数击碎-16-字节对齐并诱发-4-way-写冲突">陷阱二：133 不是 4 的倍数，击碎 16 字节对齐并诱发 4-way 写冲突</h3>
-<ul>
-<li><strong>写入端灾难</strong>：因 $133 \bmod 4 = 1$，非 4 倍数行无法 16 字节对齐，只能手写 4 条标量 <code>STS</code>：<code>Bs[w * 133 + 4l + j]</code>。此时 32 个线程以步长 $s = 4$ 写入标量 <code>float</code>，由数论公式 $\text{冲突路数}=\gcd(s, 32)$：
-\[\text{冲突路数} = \gcd(4, 32) = \mathbf{4\text{-way}}\]
-Kernel 6 中原本 0 冲突的 1 条 <code>STS.128</code>，在 Kernel 8 里直接退化为 <strong>4 条各带 4-way 冲突的标量 <code>STS</code></strong>！</li>
-<li><strong>读取端部分退化</strong>：当 NVCC 展开 <code>for (dotIdx = 0; dotIdx &lt; 8; ++dotIdx)</code> 后，行首偏移对 4 取模的结果周期性变化：
-<ul>
-<li><code>dotIdx = 0, 4</code>：偏移 $0, 532 \equiv 0 \pmod 4$（16 字节对齐 $\to$ 仍可生成 <strong>2 条 <code>LDS.128</code></strong>，2-way 冲突）；</li>
-<li><code>dotIdx = 2, 6</code>：偏移 $266, 798 \equiv 2 \pmod 4$（仅 8 字节对齐 $\to$ 退化为 <strong>4 条 <code>LDS.64</code></strong>）；</li>
-<li><code>dotIdx = 1, 3, 5, 7</code>：偏移 $\equiv 1, 3 \pmod 4$（4 字节对齐 $\to$ 彻底退化为 <strong>8 条标量 <code>LDS</code></strong>，且冲突恶化为 <strong>4-way</strong>！）。</li>
-</ul>
-</li>
-</ul>
-<h3 id="陷阱三与-scriptsbankcalcpy-的建模错配">陷阱三：与 <code>scripts/bank_calc.py</code> 的建模错配</h3>
-<p>上游仓库的 <code>scripts/bank_calc.py</code> 测试的是 <code>row = (i * 8) // 16 = i // 2</code>、<code>col = (i * 8) % 16</code> 的<strong>跨行访问模型</strong>（同一 Warp 内 32 个线程跨越 16 个不同行）。在该模型下，行宽从 32 改为 33（<code>+1</code> Padding）确实能把 16-way 冲突压降到 2-way（命中 <code>24/32</code> 个 Bank）。但 Kernel 8 的 <code>Bs</code> 内层读取是<strong>同行跨步访问</strong>（<code>row = dotIdx</code> 恒定），模型前提不成立。</p>
-<p>至于为何 Kernel 8（<code>16,459.2 GFLOP/s</code>）仍比 Kernel 7（<code>16,213.4 GFLOP/s</code>）略快 246 GFLOP/s：正是因为 Kernel 8 在 <code>dotIdx = 0, 2, 4, 6</code> 尚能保住部分 <code>LDS.128</code> / <code>LDS.64</code>（平均每步 5.5 条加载指令，少于 K7 的 8 条），且省去了 K7 写入端的位运算和乘除寻址开销。</p>
-<details class="problem-details"><summary>延伸推导：如何在「保留 LDS.128」的前提下真正消除共享内存 Bank Conflict？</summary><div class="details-body"><p>既然奇数 Padding 会毁掉 <code>float4</code> 对齐、线性化又会毁掉单线程连续访问，工业级 CUDA SGEMM（以及后续的 Kernel 10 与 CUTLASS）是如何解决这个两难问题的？核心有三种硬件级方案：</p>
-<ol>
-<li>
-<p><strong>对齐友好的 <code>+4</code> Padding（针对 <code>As</code> 的 2-way 写冲突）</strong>：
-回到 Part 7 审计过的 <code>As</code> 写冲突：偶 Lane (<code>innerColA = 0</code>) 与奇 Lane (<code>innerColA = 1</code>) 的地址差为 $4 \times BM$。若把 <code>As</code> 的行宽从 <code>BM = 128</code> 改为 <strong><code>BM + 4 = 132</code></strong>：</p>
-<ul>
-<li><code>dotIdx * 132</code> 恒为 4 的倍数 $\implies$ 读取 <code>As</code> 的 <strong><code>LDS.128</code> 100% 保留</strong>！</li>
-<li>写入 <code>As</code> 时，奇偶 Lane 的 Bank 差变为 $4 \times 132 = 528 \equiv \mathbf{16} \pmod{32}$！偶 Lane 落入 Bank <code>0..15</code> 时奇 Lane 精确落入 Bank <code>16..31</code>，<strong>彻底实现 0-way 写冲突</strong>！</li>
-</ul>
-</li>
-<li>
-<p><strong>Warp 级分块重组（Warptiling，见 Part 10: Kernel 10）</strong>：
-在 Kernel 10 中，单个 Warp 负责的输出子块（Warp Tile）在 $M$ 和 $N$ 两个方向上重新排布线程网格（例如 <code>WN = 64</code> 划分为 4 列或 8 列并配合 <code>WNITER</code> 迭代），使 Warp 内的 <code>LDS.128</code> 跨度与广播模式重新对齐，并大幅提高寄存器复用率与 FMA/LDS 比例，让少量残留的 SMEM 冲突被庞大的 FFMA 流水线完全隐藏。</p>
-</li>
-<li>
-<p><strong>128-bit 粒度 XOR Swizzling（cuBLAS / CUTLASS 标准解法）</strong>：
-不增加任何填充列（零额外 SMEM 容量占用），而是将每行按 16 字节（1 个 <code>float4</code> = 4 个 Bank）分块，在存储与读取时对 <code>float4</code> 块编号做异或置换：
-\[\text{phys\_vec\_col} = \text{vec\_col} \oplus (\text{row} \bmod 8)\]
-因为异或操作在 <strong>128-bit (<code>float4</code>) 边界上</strong> 进行，每个 <code>float4</code> 内部 4 个连续 <code>float</code> 依然保持 16 字节严格对齐（<strong>100% 保留 <code>LDS.128</code> 与 <code>STS.128</code></strong>），同时跨行与跨列访问都能双射打散到全部 32 个 Bank，达到理论上的 <strong>0-way Conflict + 128 B/cycle 满载</strong>！</p>
-</li>
-</ol>
-</div></details>
-<hr>
-<h2 id="3-kernel-6-7-8-微架构指标全景对比与工程启示">3. Kernel 6 / 7 / 8 微架构指标全景对比与工程启示</h2>
+      <article class="prose"><p>在 <a href="../k7-bank-conflicts/">Part 7（Kernel 7）</a> 中，线性化重排 <code>Bs</code> 虽然将读取侧 Bank Conflict 压至 0-way，却因彻底破坏单线程连续性而丧失全部 <code>LDS.128</code> 与 <code>STS.128</code>，性能反降 11.1%。沿经典矩阵转置的思路，能否保留行主序布局、仅在 <code>Bs</code> 每行末尾追加无用填充列（Extra-Col Padding）来错开 32-Bank 映射，同时保住 128-bit 向量化访存？<strong>Kernel 8</strong>（<code>8_kernel_bank_extra_col.cuh</code>）在 NVIDIA RTX A6000（Ampere GA102, $4096 \times 4096$ FP32）上给出了同样否定的工程答案：实测吞吐量 <strong>16,459.2 GFLOP/s</strong>（70.8% cuBLAS），虽比 Kernel 7 略高 245.8 GFLOP/s，仍比基线 Kernel 6 落后 <strong>9.7%</strong>。</p>
 <div class="table-wrap"><table>
 <thead>
 <tr>
-<th style="text-align:left">微架构指标（RTX A6000, $4096^2$）</th>
-<th style="text-align:center">Kernel 6（Vectorize）</th>
-<th style="text-align:center">Kernel 7（Linearize）</th>
+<th style="text-align:left">Kernel</th>
+<th style="text-align:center">A6000 吞吐量（GFLOP/s）</th>
+<th style="text-align:center">相对 cuBLAS</th>
+<th style="text-align:center">相对 Kernel 6</th>
+<th style="text-align:left"><code>Bs</code> 布局与核心变动</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td style="text-align:left"><a href="../k5-2d-blocktiling/">Kernel 5: 2D Blocktiling</a></td>
+<td style="text-align:center"><code>15,971.7</code></td>
+<td style="text-align:center">68.7%</td>
+<td style="text-align:center">-12.4%</td>
+<td style="text-align:left">标量 32-bit 访存，8×8 寄存器外积</td>
+</tr>
+<tr>
+<td style="text-align:left"><strong><a href="../k6-vectorize/">Kernel 6: Vectorized Mem Access</a></strong></td>
+<td style="text-align:center"><strong><code>18,237.3</code></strong></td>
+<td style="text-align:center"><strong>78.4%</strong></td>
+<td style="text-align:center"><strong>基线（0%）</strong></td>
+<td style="text-align:left"><code>As</code> 转置 + <code>float4</code> 128-bit 访存，行宽 <code>BN = 128</code></td>
+</tr>
+<tr>
+<td style="text-align:left"><a href="../k7-bank-conflicts/">Kernel 7: Avoid Bank Conflicts (Linearize)</a></td>
+<td style="text-align:center"><code>16,213.4</code></td>
+<td style="text-align:center">69.7%</td>
+<td style="text-align:center">-11.1%</td>
+<td style="text-align:left"><code>Bs</code> 线性重排为 <code>[8][8][16]</code>，读端 0 冲突但退回标量</td>
+</tr>
+<tr>
+<td style="text-align:left"><strong>Kernel 8: Avoid Bank Conflicts (Offset)</strong></td>
+<td style="text-align:center"><strong><code>16,459.2</code></strong></td>
+<td style="text-align:center"><strong>70.8%</strong></td>
+<td style="text-align:center"><strong>-9.7%</strong></td>
+<td style="text-align:left"><code>Bs</code> 行尾填充 <code>extraCols = 5</code>，行宽变为 <code>133</code></td>
+</tr>
+<tr>
+<td style="text-align:left">Kernel 0: cuBLAS (FP32)</td>
+<td style="text-align:center"><code>23,249.6</code></td>
+<td style="text-align:center">100.0%</td>
+<td style="text-align:center">+27.5%</td>
+<td style="text-align:left">NVIDIA 汇编级全精度 FP32 参考基线</td>
+</tr>
+</tbody>
+</table></div>
+<div class="intuition-box">
+<div class="box-label">核心微架构结论</div>
+<p>Kernel 8 的 <code>extraCols = 5</code> 同时踩中了三重物理约束：<strong>第一</strong>，内层循环的 <code>dotIdx * 133</code> 对同一 Warp 全部 32 个线程是相同常数，对同行步长为 8 的读冲突消除效果严格为零；<strong>第二</strong>，行宽 <code>133</code> 不是 4 的倍数，直接击碎 16 字节对齐，将写端无冲突的 <code>1 × STS.128</code> 劣化为 <code>4 × STS</code>（<strong>4-way 写冲突</strong>），并使读端 8 步循环中有 6 步退化为 <code>LDS.64</code> 或标量 <code>LDS</code>（且冲突恶化至 <strong>4-way</strong>）；<strong>第三</strong>，算术强度完全不变，但每 K-Tile 的 SMEM 访存指令数从 37 条膨胀至 <strong>68 条</strong>（+83.8%），持续挤压 MIO 队列与 <code>FFMA</code> 发射带宽。</p>
+</div>
+<hr>
+<h2 id="1-数论第一性原理奇偶对齐互斥定理与交互模拟">1. 数论第一性原理：奇偶对齐互斥定理与交互模拟</h2>
+<p>在审阅 Kernel 8 源码之前，先从 32-Bank 模映射与 128-bit 地址对齐两条硬件铁律出发，定量证明朴素列填充为何在整数域中存在不可调和的刚性矛盾。</p>
+<div class="formula-card">
+<div class="box-label">定理 · 奇偶对齐互斥定理（Extra-Col Padding vs 128-bit Alignment）</div>
+<p>设二维共享内存数组每行逻辑宽为 <code>Stride</code>（单位：<code>float</code>），末尾追加 <code>Pad</code> 个填充元素，有效行跨度为 $S_{\text{eff}} = \text{Stride} + \text{Pad}$。</p>
+<ol>
+<li><strong>跨行 32 路无冲突条件</strong>：若同一 Warp 的 32 个线程（$\text{lane} \in \{0, \dots, 31\}$）按步长 $S_{\text{eff}}$ 跨行读取同列元素，地址为 $a_0 + \text{lane} \cdot S_{\text{eff}}$，由同余方程 $\text{lane}_1 \cdot S_{\text{eff}} \equiv \text{lane}_2 \cdot S_{\text{eff}} \pmod{32}$ 可得冲突路数为 $\gcd(S_{\text{eff}}, 32)$。达到 1-way 零冲突的充要条件为：
+\[\gcd(S_{\text{eff}}, 32) = 1 \iff 2 \nmid S_{\text{eff}} \quad\text{（}S_{\text{eff}}\text{ 必须为奇数）}\]</li>
+<li><strong>全行 128-bit 向量化对齐条件</strong>：<code>LDS.128</code> / <code>STS.128</code> 要求目标字节地址为 16 字节（即 4 个 <code>float</code>）的整数倍。要求任意行 $r \ge 0$ 的行首地址 $4 \cdot r \cdot S_{\text{eff}}$ 均满足 16 字节对齐，充要条件为：
+\[16 \mid 4 S_{\text{eff}} \iff 4 \mid S_{\text{eff}} \quad\text{（}S_{\text{eff}} \equiv 0 \pmod 4\text{）}\]</li>
+<li><strong>互斥证明</strong>：若满足条件 2（$4 \mid S_{\text{eff}}$），则 $4 \mid \gcd(S_{\text{eff}}, 32)$，于是跨行冲突路数必满足：
+\[\text{way}(S_{\text{eff}}) = \gcd(S_{\text{eff}}, 32) \ge 4\]
+反之，若满足条件 1（$S_{\text{eff}}$ 为奇数），则 $S_{\text{eff}} \bmod 4 \in \{1, 3\}$，<strong>所有非 4 倍数行均丧失 16 字节对齐</strong>，无法对任意行发射 <code>LDS.128</code> / <code>STS.128</code>。</li>
+</ol>
+<p><strong>推论</strong>：单纯增加固定标量列填充，<strong>不可能</strong>同时满足「全 32 行跨行 0 冲突」与「全行 128-bit 向量化对齐」。</p>
+</div>
+<h3 id="交互实验动手验证-32-bank-冲突与-float4-对齐的互斥边界">交互实验：动手验证 32-Bank 冲突与 <code>float4</code> 对齐的互斥边界</h3>
+<p>使用下方 32-Bank 模拟器调节 <strong>矩阵列宽 Stride</strong>（16–128）与 <strong>Extra-Col Padding</strong>（<code>+0</code> 到 <code>+4</code>），实时观察冲突路数与 128-bit 对齐指标的联动变化：</p>
+<div data-widget="sgemm-bank-sim"></div>
+<p>建议依次验证以下四组参数组合：</p>
+<ol>
+<li><strong>基线（Stride = <code>32</code> 或 <code>128</code>，Padding = <code>+0</code>）</strong>：有效行跨度满足 <code>eff % 4 == 0</code>（<code>4-float 对齐 ✓</code>），但 $\gcd(128, 32) = 32$，跨行 32 路访问全部折叠到 Bank 0（<strong>32-way 冲突</strong>，仅命中 <code>1 / 32</code> 个 Bank）。</li>
+<li><strong>奇数填充（Stride = <code>128</code>，Padding = <code>+1</code> 或 <code>+3</code>）</strong>：有效跨度变为 <code>129</code> 或 <code>131</code>，与 32 互质（$\gcd = 1$），冲突立刻清零至 <strong>1-way（32 / 32 Bank 全命中）</strong>——但右侧对齐指标立刻翻红：<strong>破坏 <code>float4</code> 对齐 ✗</strong>。注：Kernel 8 的 <code>extraCols = 5</code>（有效跨度 <code>133</code>）与 <code>+1</code> 在模 4 与模 32 下同余等价（$133 \equiv 1 \pmod 4$ 且 $\gcd(133, 32) = 1$），同样落入破坏对齐的区间。</li>
+<li><strong>偶非 4 倍数填充（Stride = <code>128</code>，Padding = <code>+2</code>）</strong>：有效跨度 <code>130</code> 既破坏 <code>float4</code> 对齐（$130 \bmod 4 = 2$，仅剩 8B 对齐），又保留 $\gcd(130, 32) = 2$ 的 <strong>2-way 冲突</strong>（命中 <code>16 / 32</code> 个 Bank），两头落空。</li>
+<li><strong>4 倍数填充（Stride = <code>128</code>，Padding = <code>+4</code>）</strong>：有效跨度 <code>132</code> 维持 <strong><code>4-float 对齐 ✓</code></strong>，全 32 行跨行仍有 $\gcd(132, 32) = 4$ 的 <strong>4-way 冲突</strong>（命中 <code>8 / 32</code> 个 Bank）——但对于只需错开偶奇两路的 <code>As</code> 转置写冲突，这恰好是精确的零冲突解（详见第 5 节推导）。</li>
+</ol>
+<hr>
+<h2 id="2-kernel-8-完整源码与-runnercu-启动几何核查">2. Kernel 8 完整源码与 <code>runner.cu</code> 启动几何核查</h2>
+<p>下面给出上游 <code>upstream/src/kernels/8_kernel_bank_extra_col.cuh</code> 的完整 103 行代码。相较于 <a href="../k6-vectorize/">Kernel 6</a>，本内核仅在 3 处围绕 <code>Bs</code> 引入了 <code>extraCols = 5</code>：<strong>声明数组（第 25–26 行）</strong>、<strong>写入 <code>Bs</code>（第 56–60 行）</strong> 与 <strong>读取 <code>Bs</code>（第 73–75 行）</strong>，<code>As</code> 转置加载与 <code>C</code> 的向量化写回逻辑完全不变。</p>
+<pre><code class="hljs language-cpp"><span class="hljs-meta">#<span class="hljs-keyword">pragma</span> once</span>
+
+<span class="hljs-meta">#<span class="hljs-keyword">include</span> <span class="hljs-string">&lt;algorithm&gt;</span></span>
+<span class="hljs-meta">#<span class="hljs-keyword">include</span> <span class="hljs-string">&lt;cassert&gt;</span></span>
+<span class="hljs-meta">#<span class="hljs-keyword">include</span> <span class="hljs-string">&lt;cstdio&gt;</span></span>
+<span class="hljs-meta">#<span class="hljs-keyword">include</span> <span class="hljs-string">&lt;cstdlib&gt;</span></span>
+<span class="hljs-meta">#<span class="hljs-keyword">include</span> <span class="hljs-string">&lt;cublas_v2.h&gt;</span></span>
+<span class="hljs-meta">#<span class="hljs-keyword">include</span> <span class="hljs-string">&lt;cuda_runtime.h&gt;</span></span>
+
+<span class="hljs-meta">#<span class="hljs-keyword">define</span> CEIL_DIV(M, N) (((M) + (N)-1) / (N))</span>
+
+<span class="hljs-keyword">template</span> &lt;<span class="hljs-type">const</span> <span class="hljs-type">int</span> BM, <span class="hljs-type">const</span> <span class="hljs-type">int</span> BN, <span class="hljs-type">const</span> <span class="hljs-type">int</span> BK, <span class="hljs-type">const</span> <span class="hljs-type">int</span> TM, <span class="hljs-type">const</span> <span class="hljs-type">int</span> TN&gt;
+<span class="hljs-function">__global__ <span class="hljs-type">void</span> <span class="hljs-title">sgemmResolveBankExtraCol</span><span class="hljs-params">(<span class="hljs-type">int</span> M, <span class="hljs-type">int</span> N, <span class="hljs-type">int</span> K, <span class="hljs-type">float</span> alpha,
+                                         <span class="hljs-type">float</span> *A, <span class="hljs-type">float</span> *B, <span class="hljs-type">float</span> beta,
+                                         <span class="hljs-type">float</span> *C)</span> </span>{
+  <span class="hljs-type">const</span> uint cRow = blockIdx.y;
+  <span class="hljs-type">const</span> uint cCol = blockIdx.x;
+
+  <span class="hljs-comment">// BN/TN are the number of threads to span a column</span>
+  <span class="hljs-type">const</span> <span class="hljs-type">int</span> threadCol = threadIdx.x % (BN / TN);
+  <span class="hljs-type">const</span> <span class="hljs-type">int</span> threadRow = threadIdx.x / (BN / TN);
+
+  <span class="hljs-comment">// allocate space for the current blocktile in smem</span>
+  __shared__ <span class="hljs-type">float</span> As[BM * BK];
+  <span class="hljs-type">const</span> <span class="hljs-type">int</span> extraCols = <span class="hljs-number">5</span>;
+  __shared__ <span class="hljs-type">float</span> Bs[BK * (BN + extraCols)];
+
+  <span class="hljs-comment">// Move blocktile to beginning of A&#x27;s row and B&#x27;s column</span>
+  A += cRow * BM * K;
+  B += cCol * BN;
+  C += cRow * BM * N + cCol * BN;
+
+  <span class="hljs-comment">// calculating the indices that this thread will load into SMEM</span>
+  <span class="hljs-comment">// we&#x27;ll load 128bit / 32bit = 4 elements per thread at each step</span>
+  <span class="hljs-type">const</span> uint innerRowA = threadIdx.x / (BK / <span class="hljs-number">4</span>);
+  <span class="hljs-type">const</span> uint innerColA = threadIdx.x % (BK / <span class="hljs-number">4</span>);
+  <span class="hljs-type">const</span> uint innerRowB = threadIdx.x / (BN / <span class="hljs-number">4</span>);
+  <span class="hljs-type">const</span> uint innerColB = threadIdx.x % (BN / <span class="hljs-number">4</span>);
+
+  <span class="hljs-comment">// allocate thread-local cache for results in registerfile</span>
+  <span class="hljs-type">float</span> threadResults[TM * TN] = {<span class="hljs-number">0.0</span>};
+  <span class="hljs-type">float</span> regM[TM] = {<span class="hljs-number">0.0</span>};
+  <span class="hljs-type">float</span> regN[TN] = {<span class="hljs-number">0.0</span>};
+
+  <span class="hljs-comment">// outer-most loop over block tiles</span>
+  <span class="hljs-keyword">for</span> (uint bkIdx = <span class="hljs-number">0</span>; bkIdx &lt; K; bkIdx += BK) {
+    <span class="hljs-comment">// populate the SMEM caches</span>
+    <span class="hljs-comment">// transpose A while loading it</span>
+    float4 tmp =
+        <span class="hljs-keyword">reinterpret_cast</span>&lt;float4 *&gt;(&amp;A[innerRowA * K + innerColA * <span class="hljs-number">4</span>])[<span class="hljs-number">0</span>];
+    As[(innerColA * <span class="hljs-number">4</span> + <span class="hljs-number">0</span>) * BM + innerRowA] = tmp.x;
+    As[(innerColA * <span class="hljs-number">4</span> + <span class="hljs-number">1</span>) * BM + innerRowA] = tmp.y;
+    As[(innerColA * <span class="hljs-number">4</span> + <span class="hljs-number">2</span>) * BM + innerRowA] = tmp.z;
+    As[(innerColA * <span class="hljs-number">4</span> + <span class="hljs-number">3</span>) * BM + innerRowA] = tmp.w;
+
+    tmp = <span class="hljs-keyword">reinterpret_cast</span>&lt;float4 *&gt;(&amp;B[innerRowB * N + innerColB * <span class="hljs-number">4</span>])[<span class="hljs-number">0</span>];
+    Bs[innerRowB * (BN + extraCols) + innerColB * <span class="hljs-number">4</span> + <span class="hljs-number">0</span>] = tmp.x;
+    Bs[innerRowB * (BN + extraCols) + innerColB * <span class="hljs-number">4</span> + <span class="hljs-number">1</span>] = tmp.y;
+    Bs[innerRowB * (BN + extraCols) + innerColB * <span class="hljs-number">4</span> + <span class="hljs-number">2</span>] = tmp.z;
+    Bs[innerRowB * (BN + extraCols) + innerColB * <span class="hljs-number">4</span> + <span class="hljs-number">3</span>] = tmp.w;
+    __syncthreads();
+
+    <span class="hljs-comment">// advance blocktile</span>
+    A += BK;     <span class="hljs-comment">// move BK columns to right</span>
+    B += BK * N; <span class="hljs-comment">// move BK rows down</span>
+
+    <span class="hljs-comment">// calculate per-thread results</span>
+    <span class="hljs-keyword">for</span> (uint dotIdx = <span class="hljs-number">0</span>; dotIdx &lt; BK; ++dotIdx) {
+      <span class="hljs-comment">// block into registers</span>
+      <span class="hljs-keyword">for</span> (uint i = <span class="hljs-number">0</span>; i &lt; TM; ++i) {
+        regM[i] = As[dotIdx * BM + threadRow * TM + i];
+      }
+      <span class="hljs-keyword">for</span> (uint i = <span class="hljs-number">0</span>; i &lt; TN; ++i) {
+        regN[i] = Bs[dotIdx * (BN + extraCols) + threadCol * TN + i];
+      }
+      <span class="hljs-keyword">for</span> (uint resIdxM = <span class="hljs-number">0</span>; resIdxM &lt; TM; ++resIdxM) {
+        <span class="hljs-keyword">for</span> (uint resIdxN = <span class="hljs-number">0</span>; resIdxN &lt; TN; ++resIdxN) {
+          threadResults[resIdxM * TN + resIdxN] +=
+              regM[resIdxM] * regN[resIdxN];
+        }
+      }
+    }
+    __syncthreads();
+  }
+
+  <span class="hljs-comment">// write out the results</span>
+  <span class="hljs-keyword">for</span> (uint resIdxM = <span class="hljs-number">0</span>; resIdxM &lt; TM; resIdxM += <span class="hljs-number">1</span>) {
+    <span class="hljs-keyword">for</span> (uint resIdxN = <span class="hljs-number">0</span>; resIdxN &lt; TN; resIdxN += <span class="hljs-number">4</span>) {
+      <span class="hljs-comment">// load C vector into registers</span>
+      float4 tmp = <span class="hljs-keyword">reinterpret_cast</span>&lt;float4 *&gt;(
+          &amp;C[(threadRow * TM + resIdxM) * N + threadCol * TN + resIdxN])[<span class="hljs-number">0</span>];
+      <span class="hljs-comment">// perform GEMM update in reg</span>
+      tmp.x = alpha * threadResults[resIdxM * TN + resIdxN] + beta * tmp.x;
+      tmp.y = alpha * threadResults[resIdxM * TN + resIdxN + <span class="hljs-number">1</span>] + beta * tmp.y;
+      tmp.z = alpha * threadResults[resIdxM * TN + resIdxN + <span class="hljs-number">2</span>] + beta * tmp.z;
+      tmp.w = alpha * threadResults[resIdxM * TN + resIdxN + <span class="hljs-number">3</span>] + beta * tmp.w;
+      <span class="hljs-comment">// write back</span>
+      <span class="hljs-keyword">reinterpret_cast</span>&lt;float4 *&gt;(
+          &amp;C[(threadRow * TM + resIdxM) * N + threadCol * TN + resIdxN])[<span class="hljs-number">0</span>] =
+          tmp;
+    }
+  }
+}
+</code></pre>
+<h3 id="启动配置与共享内存占用核查upstreamsrcrunnercu-第-265287-行">启动配置与共享内存占用核查（<code>upstream/src/runner.cu</code> 第 265–287 行）</h3>
+<p>在大矩阵基准路径（$M \ge 128, N \ge 128$）下，<code>runSgemmResolveBankExtraCol</code> 沿用与 Kernel 6/7 完全一致的模板参数与线程网格：</p>
+<p>\[BM = 128, \quad BN = 128, \quad BK = 8, \quad TM = 8, \quad TN = 8, \quad \text{blockDim.x} = \frac{128 \times 128}{8 \times 8} = 256\text{（8 Warps）}\]</p>
+<ul>
+<li><strong>静态共享内存开销</strong>：<code>As</code> 占 $128 \times 8 \times 4 = 4{,}096\text{ B}$，<code>Bs</code> 占 $8 \times (128 + 5) \times 4 = 4{,}256\text{ B}$，单 Block 合计 <strong>$8{,}352\text{ B} \approx 8.16\text{ KB}$</strong>（仅比 Kernel 6 多 160 B / +1.95%）。在 GA102 每 SM 100 KB 共享内存上限下，这 160 字节绝不会拉低 SM Occupancy（瓶颈在寄存器而非 SMEM 容量）。</li>
+<li><strong>小矩阵回退分支核查</strong>：当 $M < 128$ 或 $N < 128$ 时，<code>runner.cu</code> 回退启动 <code>BM = 64, BN = 64</code>（<code>blockDim = 64</code> 线程）。与 Kernel 7 不同，Kernel 8 没有硬编码 <code>16</code> 或 <code>8</code>，但仍继承了 Kernel 6 的单次搬运缺陷：64 线程每轮仅加载 $64 \times 4 = 256$ 个 <code>float</code>，遗漏了 <code>As</code>、<code>Bs</code>（各 512 个 <code>float</code>）的后半部分。基准集 $\{128, \dots, 4096\}$ 全部走大矩阵分支，因此未触发该缺陷。</li>
+</ul>
+<hr>
+<h2 id="3-extracols-5-的三重微架构陷阱全链路数学剖析">3. <code>extraCols = 5</code> 的三重微架构陷阱（全链路数学剖析）</h2>
+<p>将线程编号写为 Warp 号 $w \in [0, 7]$ 与 Lane 号 $l \in [0, 31]$ 的标准分解 $\text{threadIdx.x} = 32w + l$，对应到 Kernel 8 中涉及 <code>Bs</code> 的四个关键坐标为：</p>
+<p>\[\text{innerRowB} = \left\lfloor \frac{32w + l}{32} \right\rfloor = w, \qquad \text{innerColB} = (32w + l) \bmod 32 = l\]</p>
+<p>\[\text{threadRow} = \left\lfloor \frac{32w + l}{16} \right\rfloor = 2w + \left\lfloor \frac{l}{16} \right\rfloor, \qquad \text{threadCol} = (32w + l) \bmod 16 = l \bmod 16\]</p>
+<p>将上述坐标逐一代入 <code>Bs</code> 的读取端与写入端，即可精准定位 <code>extraCols = 5</code> 触发的三重微架构陷阱。</p>
+<h3 id="31-陷阱一全-warp-公共常数无法消除行内读冲突">3.1 陷阱一：全 Warp 公共常数无法消除行内读冲突</h3>
+<p>考察内层循环第 74 行的 <code>Bs</code> 读取地址及其模 32 映射（$BN + \text{extraCols} = 133$，$TN = 8$）：</p>
+<p>\[\text{idx}_{\text{read}}(\text{dotIdx}, l, i) = \text{dotIdx} \cdot 133 + (l \bmod 16) \cdot 8 + i\]</p>
+<p>\[\text{bank}_{\text{read}}(\text{dotIdx}, l, i) = \bigl(\underbrace{\text{dotIdx} \cdot 133}_{\text{Warp Uniform 常数 } C} + (l \bmod 16) \cdot 8 + i\bigr) \bmod 32\]</p>
+<p>在执行内层循环的任意第 <code>dotIdx</code> 步时，同一 Warp 的全部 32 个线程访问的是 <code>Bs</code> 的<strong>同一行</strong>，因此 $\text{dotIdx} \cdot 133$ 对所有 32 个 Lane 而言是完全相同的常数 $C$（进一步化简，$133 = 4 \times 32 + 5 \implies C \equiv 5 \cdot \text{dotIdx} \pmod{32}$）。</p>
+<p>比较同一 Warp 内任意满足 <code>threadCol</code> 相差 4 的两个线程 $k$ 与 $k + 4$（$k \in \{0, 1, 2, 3, 8, 9, 10, 11\}$）：</p>
+<p>\[\bigl(C + 8(k + 4) + i\bigr) - \bigl(C + 8k + i\bigr) = 32 \equiv 0 \pmod{32}\]</p>
+<p>公因子 $C$ 在作差时精确抵消！把全部 32 个线程的 Bank 编号统一循环右移 $5 \cdot \text{dotIdx}$ 位，只是把碰撞点从 Bank <code>{0, 1, 2, 3}</code> 整体搬到了 Bank <code>{(5·dotIdx) % 32, ...}</code>，<strong>线程间的 Bank 碰撞拓扑丝毫未变</strong>。</p>
+<blockquote>
+<p><strong>核心结论</strong>：行尾 Padding 仅改变<strong>行与行之间</strong>（跨行）的相对 Bank 偏移，对<strong>同一行内</strong>（同 <code>dotIdx</code>）由步长 <code>TN = 8</code> 造成的 Bank Conflict 消除效果严格为零。</p>
+</blockquote>
+<h3 id="32-陷阱二133-击碎-16b-对齐写端-4-way-冲突与读端三态退化">3.2 陷阱二：133 击碎 16B 对齐——写端 4-way 冲突与读端三态退化</h3>
+<p>由于 $133 = 4 \times 33 + 1 \equiv 1 \pmod 4$，行宽不再是 4 的倍数，128-bit 向量化访存所需要的 16 字节对齐条件在读写两端同时崩塌。</p>
+<h4>写端退化（第 56–60 行）：0-way <code>STS.128</code> $\to$ 四条 4-way 标量 <code>STS</code></h4>
+<p>对于 Warp $w$（<code>innerRowB = w</code>），每行起始偏移 $133w \bmod 4 = w \bmod 4$：在 8 个 Warp 中，有 6 个 Warp（$w \in \{1, 2, 3, 5, 6, 7\}$）的行首地址<strong>非 16 字节对齐</strong>，无法通过 <code>reinterpret_cast&lt;float4*&gt;</code> 发射 <code>STS.128</code>。代码被迫将其手写拆解为 4 条 32-bit 标量 <code>STS</code>：</p>
+<p>\[\text{idx}_{\text{store}}(w, l, j) = 133w + 4l + j, \qquad j \in \{0, 1, 2, 3\}\]</p>
+<p>对 32 取模（利用 $133 \equiv 5 \pmod{32}$）：</p>
+<p>\[\text{bank}_{\text{store}}(w, l, j) = (5w + 4l + j) \bmod 32\]</p>
+<p>在固定 Warp $w$ 和分量 $j$ 的单条标量 <code>STS</code> 指令中，$5w + j$ 为全 Warp 常数，32 个线程以固定步长 $s = 4$ 写入 32 个互异地址。由数论冲突公式：</p>
+<p>\[\text{冲突路数} = \gcd(4, 32) = \mathbf{4\text{-way}}, \qquad \text{命中独立 Bank 数} = \frac{32}{4} = \mathbf{8 / 32}\]</p>
+<p>具体地，对任意 $r \in [0, 7]$，四个相隔 8 的线程 $l \in \{r,\; r+8,\; r+16,\; r+24\}$ 满足 $4(r + 8t) = 4r + 32t \equiv 4r \pmod{32}$，写入互异地址（间距 32 floats = 128 B）却精准撞进同一个 Bank！Kernel 6 中 0 冲突、满载 128 B/cycle 的 <strong><code>1 × STS.128</code></strong>，被劣化成了 <strong>4 条各带 4-way 冲突、有效带宽仅 32 B/cycle 的标量 <code>STS</code></strong>。</p>
+<h4>读端三态退化（第 73–75 行）：循环展开后的周期性对齐崩塌</h4>
+<p>由于外层 <code>for (uint dotIdx = 0; dotIdx &lt; 8; ++dotIdx)</code> 循环界是编译期常量 <code>BK = 8</code>，NVCC 将其完全展开，并逐次检查每步 <code>dotIdx</code> 的行首对齐属性。因 <code>threadCol * 8</code> 恒为 8 的倍数（满足 16B 对齐），每步读取的最终字节对齐完全由 <code>dotIdx * 133</code> 对 4 取模决定：</p>
+<p>\[(\text{dotIdx} \cdot 133 + \text{threadCol} \cdot 8) \bmod 4 = \text{dotIdx} \bmod 4\]</p>
+<p>展开后的 8 个 <code>dotIdx</code> 步自动分裂为三种截然不同的指令形态与硬件子事务（Wavefront Phase）行为：</p>
+<div class="table-wrap"><table>
+<thead>
+<tr>
+<th style="text-align:center"><code>dotIdx</code> 取值</th>
+<th style="text-align:center">行首对齐（$\bmod 4$）</th>
+<th style="text-align:center">编译器生成指令（每步）</th>
+<th style="text-align:center">单条指令硬件分相</th>
+<th style="text-align:center">活跃 Bank 数 / 相</th>
+<th style="text-align:center">冲突路数</th>
+<th style="text-align:center">有效带宽 / 相</th>
+<th style="text-align:center">每步 Bank 周期数</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td style="text-align:center"><strong><code>0, 4</code></strong>（2 步）</td>
+<td style="text-align:center"><code>0</code>（16B 对齐）</td>
+<td style="text-align:center"><strong><code>2 × LDS.128</code></strong></td>
+<td style="text-align:center">4 相 × 8 线程（Quarter-Warp）</td>
+<td style="text-align:center"><code>16 / 32</code></td>
+<td style="text-align:center"><strong>2-way</strong></td>
+<td style="text-align:center">64 B/cycle</td>
+<td style="text-align:center"><code>2 × 4 × 2 = 16</code></td>
+</tr>
+<tr>
+<td style="text-align:center"><strong><code>2, 6</code></strong>（2 步）</td>
+<td style="text-align:center"><code>2</code>（仅 8B 对齐）</td>
+<td style="text-align:center"><strong><code>4 × LDS.64</code></strong></td>
+<td style="text-align:center">2 相 × 16 线程（Half-Warp）</td>
+<td style="text-align:center"><strong><code>8 / 32</code></strong></td>
+<td style="text-align:center"><strong>4-way</strong></td>
+<td style="text-align:center">32 B/cycle</td>
+<td style="text-align:center"><code>4 × 2 × 4 = 32</code></td>
+</tr>
+<tr>
+<td style="text-align:center"><strong><code>1, 3, 5, 7</code></strong>（4 步）</td>
+<td style="text-align:center"><code>1, 3</code>（仅 4B 对齐）</td>
+<td style="text-align:center"><strong><code>8 × LDS</code></strong>（32-bit）</td>
+<td style="text-align:center">1 相 × 32 线程（半 Warp 广播合并）</td>
+<td style="text-align:center"><strong><code>4 / 32</code></strong></td>
+<td style="text-align:center"><strong>4-way</strong></td>
+<td style="text-align:center">16 B/cycle</td>
+<td style="text-align:center"><code>8 × 1 × 4 = 32</code></td>
+</tr>
+</tbody>
+</table></div>
+<div class="formula-card">
+<div class="box-label">关键推导 · 为何退化为 `LDS.64` 后冲突反而从 2-way 恶化至 4-way？</div>
+<ol>
+<li><strong>在 <code>LDS.128</code>（<code>dotIdx = 0, 4</code>）中</strong>：单条指令全 Warp 请求 $32 \times 16 = 512\text{ B}$，硬件将其拆为 4 个 <strong>8 线程 Quarter-Warp 相</strong>（Lanes <code>0..7</code>、<code>8..15</code>、<code>16..23</code>、<code>24..31</code>）。在 Phase 0（Lanes <code>0..7</code>）内，每个线程取 4 个连续 Bank，仅存在 <code>(0, 4)</code>、<code>(1, 5)</code>、<code>(2, 6)</code>、<code>(3, 7)</code> 四对 <strong>2-way 碰撞</strong>，激活 $4 \times 4 = 16$ 个 Bank。</li>
+<li><strong>在 <code>LDS.64</code>（<code>dotIdx = 2, 6</code>）中</strong>：单条指令全 Warp 请求 $32 \times 8 = 256\text{ B}$，硬件拆为 2 个 <strong>16 线程 Half-Warp 相</strong>（Lanes <code>0..15</code> 与 <code>16..31</code>）。在 Phase 0 内，<strong>全部 16 个互异 <code>threadCol = 0..15</code> 同时进入 Crossbar 仲裁</strong>！以 <code>dotIdx = 2</code>（基址 $266 \equiv 10 \pmod{32}$）、加载 <code>i = 0, 1</code> 为例：
+<ul>
+<li><code>threadCol = 0, 4, 8, 12</code> 均命中 Bank <code>{10, 11}</code>；</li>
+<li><code>threadCol = 1, 5, 9, 13</code> 均命中 Bank <code>{18, 19}</code>；</li>
+<li><code>threadCol = 2, 6, 10, 14</code> 均命中 Bank <code>{26, 27}</code>；</li>
+<li><code>threadCol = 3, 7, 11, 15</code> 均命中 Bank <code>{2, 3}</code>。
+16 个互异 64-bit 地址全部挤进仅 <strong>8 个 Bank</strong>，形成 <strong>4-way Bank Conflict</strong>（每相耗时 4 周期，单条 <code>LDS.64</code> 耗时 8 周期，4 条合计 32 周期）。</li>
+</ul>
+</li>
+<li><strong>在标量 <code>LDS</code>（<code>dotIdx = 1, 3, 5, 7</code>）中</strong>：单相 32 线程里后半 Warp（Lanes <code>16..31</code>）与前半 Warp（Lanes <code>0..15</code>）访问相同地址触发硬件广播，剩余 16 个步长为 8 的互异地址仅命中 $32 / \gcd(8, 32) = \mathbf{4}$ 个 Bank，每 Bank 碰撞 $16 / 4 = \mathbf{4}$ 次（<strong>4-way 冲突</strong>）。</li>
+</ol>
+<p>将 8 步循环汇总，每个 K-Tile 内 <code>Bs</code> 读取指令总数高达：
+\[N_{\text{LDS}}(B_s) = 2 \times 2 + 2 \times 4 + 4 \times 8 = 4 + 8 + 32 = \mathbf{44\text{ 条（平均 }5.5\text{ 条/步）}}\]
+总 Bank 周期数从 Kernel 6 的 $8 \times 16 = 128$ 周期暴涨至 $2 \times 16 + 2 \times 32 + 4 \times 32 = \mathbf{224}$ <strong>周期（+75%）</strong>！</p>
+</div>
+<h3 id="33-陷阱三scriptsbankcalcpy-的跨行建模错配与源码勘误">3.3 陷阱三：<code>scripts/bank_calc.py</code> 的跨行建模错配与源码勘误</h3>
+<p>为什么作者会尝试 <code>extraCols</code> 填充？答案保留在上游仓库的离线模拟脚本 <code>upstream/scripts/bank_calc.py</code> 中：该脚本验证的并不是 Kernel 8 的<strong>同行跨步访问</strong>，而是<strong>跨 16 行的多行访问模型</strong>。</p>
+<details class="problem-details"><summary>完整源码与勘误剖析：<code>upstream/scripts/bank_calc.py</code>（33 行）</summary><div class="details-body"><pre><code class="hljs language-python">banks_naive = <span class="hljs-keyword">lambda</span> r, c: (r * <span class="hljs-number">32</span> + c) % <span class="hljs-number">32</span>
+banks_one_extra = <span class="hljs-keyword">lambda</span> r, c: (r * <span class="hljs-number">33</span> + c) % <span class="hljs-number">32</span>
+
+ITEMS_PER_WARP = <span class="hljs-number">8</span>
+
+
+<span class="hljs-keyword">def</span> <span class="hljs-title function_">printBankConflicts</span>(<span class="hljs-params">bank_fun</span>):
+    <span class="hljs-keyword">for</span> c <span class="hljs-keyword">in</span> <span class="hljs-built_in">range</span>(<span class="hljs-number">1</span>):
+        banks = []
+        <span class="hljs-keyword">for</span> i <span class="hljs-keyword">in</span> <span class="hljs-built_in">range</span>(<span class="hljs-number">32</span>):
+            row = (i * ITEMS_PER_WARP) // <span class="hljs-number">16</span> 
+            col = (i * ITEMS_PER_WARP + c) % <span class="hljs-number">16</span>
+            banks.append((i, row, col, bank_fun(row, col)))
+        <span class="hljs-built_in">print</span>(<span class="hljs-string">&quot;Step&quot;</span>, c, <span class="hljs-string">&quot;\n&quot;</span>, <span class="hljs-string">&quot;\n&quot;</span>.join([<span class="hljs-string">&quot;(&quot;</span> + <span class="hljs-string">&quot;,&quot;</span>.join(<span class="hljs-built_in">str</span>(x) <span class="hljs-keyword">for</span> x <span class="hljs-keyword">in</span> i) + <span class="hljs-string">&quot;)&quot;</span> <span class="hljs-keyword">for</span> i <span class="hljs-keyword">in</span> banks]))
+        d = {k: <span class="hljs-number">0</span> <span class="hljs-keyword">for</span> k <span class="hljs-keyword">in</span> <span class="hljs-built_in">range</span>(<span class="hljs-number">32</span>)}
+        <span class="hljs-keyword">for</span> i <span class="hljs-keyword">in</span> banks:
+            d[i[-<span class="hljs-number">1</span>]] += <span class="hljs-number">1</span>
+
+        count = <span class="hljs-number">0</span>
+        <span class="hljs-keyword">for</span> key, val <span class="hljs-keyword">in</span> d.items():
+            <span class="hljs-keyword">if</span> val &gt; <span class="hljs-number">0</span>:
+                count += <span class="hljs-number">1</span>
+
+        <span class="hljs-built_in">print</span>(
+            <span class="hljs-string">f&quot;Bank conflicts (Step <span class="hljs-subst">{c}</span>): <span class="hljs-subst">{<span class="hljs-built_in">sorted</span>(d.items(), key=<span class="hljs-keyword">lambda</span> item: item[<span class="hljs-number">1</span>], reverse=<span class="hljs-literal">True</span>)[<span class="hljs-number">0</span>][<span class="hljs-number">1</span>]}</span>, banks accessed: <span class="hljs-subst">{count}</span>/32\n&quot;</span>
+        )
+
+
+<span class="hljs-built_in">print</span>(<span class="hljs-string">&quot;---NAIVE---&quot;</span>)
+printBankConflicts(banks_naive, <span class="hljs-number">32</span>)
+
+<span class="hljs-built_in">print</span>(<span class="hljs-string">&quot;\n---EXTRA COL---&quot;</span>)
+printBankConflicts(banks_one_extra, <span class="hljs-number">33</span>)
+</code></pre>
+<p><strong>1. 脚本所建模型的精确数学含义（跨行访存）</strong></p>
+<p>对 Warp 内 32 个线程 $i \in [0, 31]$，脚本第 11–12 行构造的二维坐标为：</p>
+<p>\[\text{row}(i) = \left\lfloor \frac{8i}{16} \right\rfloor = \left\lfloor \frac{i}{2} \right\rfloor \in [0, 15], \qquad \text{col}(i) = (8i) \bmod 16 = \begin{cases} 0, & i \text{ 为偶数} \\ 8, & i \text{ 为奇数} \end{cases}\]</p>
+<p>32 个线程跨越了 <strong>16 个不同的行</strong>（每行 2 个线程，分别在列 0 与列 8）：</p>
+<ul>
+<li><strong><code>banks_naive</code>（行宽 32）</strong>：$(32r + c) \bmod 32 = c \bmod 32$。16 个偶数线程全部落入 Bank <code>0</code>，16 个奇数线程全部落入 Bank <code>8</code> $\implies$ <strong>16-way 冲突</strong>，仅命中 <strong><code>2 / 32</code></strong> 个 Bank。</li>
+<li><strong><code>banks_one_extra</code>（行宽 33，<code>+1</code> Padding）</strong>：$(33r + c) \bmod 32 = (r + c) \bmod 32$。16 个偶数线程均匀铺开在 Bank <code>0..15</code>，16 个奇数线程铺开在 Bank <code>8..23</code>；仅交集 Bank <code>8..15</code> 重叠 2 次 $\implies$ 冲突骤降至 <strong>2-way</strong>，活跃 Bank 数从 <code>2 / 32</code> 跃升至 <strong><code>24 / 32</code></strong>。</li>
+</ul>
+<p><strong>2. 建模前提错配</strong></p>
+<p>脚本得出 <code>+1</code> Padding 有效的核心前提是 <strong><code>row</code> 随线程号 <code>i</code> 变化</strong>。但在 Kernel 8 的实际内层循环里，<code>row = dotIdx</code> 对全 Warp 恒定不变，变化的是列号 <code>threadCol * 8</code>。把跨行模型下的优化策略套用到同行访问上，自然无法消除冲突。</p>
+<p><strong>3. 上游草稿脚本的一处实参笔误</strong></p>
+<p>注意第 7 行定义为单参数函数 <code>def printBankConflicts(bank_fun):</code>，而第 30、33 行调用时传入了两个实参 <code>printBankConflicts(banks_naive, 32)</code> 与 <code>printBankConflicts(banks_one_extra, 33)</code>，直接运行会触发 <code>TypeError</code>。删去多余的第二个参数即可正常运行并复现上述 <code>16-way (2/32)</code> $\to$ <code>2-way (24/32)</code> 统计结果。</p>
+</div></details>
+<hr>
+<h2 id="4-算术强度mio-指令账本与-k6-k7-k8-全景对照">4. 算术强度、MIO 指令账本与 K6 / K7 / K8 全景对照</h2>
+<p>与 Kernel 6、Kernel 7 相同，Kernel 8 没有改变任何分块尺寸（$BM = BN = 128, BK = 8, TM = TN = 8$），两级算术强度保持完全恒定：</p>
+<p>\[\text{AI}_{\text{GMEM}} = \frac{2 \cdot BM \cdot BN \cdot BK}{4 \cdot (BM \cdot BK + BK \cdot BN)} = \frac{BM \cdot BN}{2(BM + BN)} = 32.0\text{ FLOP/B}\]</p>
+<p>\[\text{AI}_{\text{SMEM}} = \frac{2 \cdot TM \cdot TN}{4 \cdot (TM + TN)} = \frac{TM \cdot TN}{2(TM + TN)} = 2.0\text{ FLOP/B}\]</p>
+<p>真正拉开三个内核实测吞吐量差距的，是<strong>每个 K-Tile（每线程 512 次 <code>FFMA</code>）内的 MIO 访存指令总数</strong>、<strong><code>FFMA : LDS</code> 发射比</strong>以及 <strong>写端与读端的冲突叠加</strong>：</p>
+<div class="table-wrap"><table>
+<thead>
+<tr>
+<th style="text-align:left">微架构指标（RTX A6000, $4096^3$, 每 Warp / K-Tile）</th>
+<th style="text-align:center"><a href="../k6-vectorize/">Kernel 6（Vectorize）</a></th>
+<th style="text-align:center"><a href="../k7-bank-conflicts/">Kernel 7（Linearize）</a></th>
 <th style="text-align:center">Kernel 8（Extra-Col = 5）</th>
 </tr>
 </thead>
 <tbody>
 <tr>
-<td style="text-align:left"><code>Bs</code> 写指令（GMEM $\to$ SMEM）</td>
-<td style="text-align:center"><strong>1 × <code>STS.128</code></strong></td>
-<td style="text-align:center">4 × 标量 <code>STS</code></td>
-<td style="text-align:center">4 × 标量 <code>STS</code></td>
+<td style="text-align:left"><code>Bs</code> 共享内存容量（每 Block）</td>
+<td style="text-align:center">4,096 B（4.00 KB）</td>
+<td style="text-align:center">4,096 B（4.00 KB）</td>
+<td style="text-align:center">4,256 B（4.16 KB，+160 B）</td>
 </tr>
 <tr>
-<td style="text-align:left"><code>Bs</code> 写冲突路数</td>
-<td style="text-align:center"><strong>0-way</strong></td>
-<td style="text-align:center">2-way</td>
-<td style="text-align:center">4-way</td>
+<td style="text-align:left"><code>As</code> 写指令与冲突</td>
+<td style="text-align:center"><code>4 × STS</code>（2-way）</td>
+<td style="text-align:center"><code>4 × STS</code>（2-way）</td>
+<td style="text-align:center"><code>4 × STS</code>（2-way）</td>
 </tr>
 <tr>
-<td style="text-align:left"><code>Bs</code> 读指令（每 <code>dotIdx</code> 步）</td>
-<td style="text-align:center"><strong>2 × <code>LDS.128</code></strong></td>
-<td style="text-align:center">8 × 标量 <code>LDS</code></td>
-<td style="text-align:center">平均 5.5 条（混合 <code>128</code>/<code>64</code>/<code>32</code>）</td>
+<td style="text-align:left"><code>Bs</code> 写指令与冲突</td>
+<td style="text-align:center"><strong><code>1 × STS.128</code>（0-way）</strong></td>
+<td style="text-align:center"><code>4 × STS</code>（2-way）</td>
+<td style="text-align:center"><code>4 × STS</code>（<strong>4-way</strong>）</td>
 </tr>
 <tr>
-<td style="text-align:left"><code>Bs</code> 读冲突路数</td>
-<td style="text-align:center">2-way</td>
-<td style="text-align:center"><strong>0-way</strong></td>
-<td style="text-align:center">2-way / 4-way（未消除）</td>
+<td style="text-align:left"><code>As</code> 读指令与冲突（8 步合计）</td>
+<td style="text-align:center"><code>16 × LDS.128</code>（0-way 广播）</td>
+<td style="text-align:center"><code>16 × LDS.128</code>（0-way 广播）</td>
+<td style="text-align:center"><code>16 × LDS.128</code>（0-way 广播）</td>
 </tr>
 <tr>
-<td style="text-align:left"><code>Bs</code> 读有效活跃 Bank 数</td>
-<td style="text-align:center">16 / 32（64 B/cycle）</td>
-<td style="text-align:center">16 / 32（64 B/cycle）</td>
-<td style="text-align:center">4~16 / 32（16~64 B/cycle）</td>
+<td style="text-align:left"><code>Bs</code> 读指令（8 步合计）</td>
+<td style="text-align:center"><strong><code>16 × LDS.128</code></strong>（2 条/步）</td>
+<td style="text-align:center"><code>64 × LDS</code>（8 条/步）</td>
+<td style="text-align:center"><strong><code>44</code> 条</strong>（<code>4×128 + 8×64 + 32×32</code>，5.5 条/步）</td>
 </tr>
 <tr>
-<td style="text-align:left">地址算术额外开销</td>
-<td style="text-align:center">低</td>
-<td style="text-align:center"><strong>高</strong>（<code>%2</code>, <code>/2</code>, <code>*4</code>, <code>*16</code>）</td>
-<td style="text-align:center">中（<code>*133</code> 非 2 次幂乘加）</td>
+<td style="text-align:left"><code>Bs</code> 读冲突与活跃 Bank</td>
+<td style="text-align:center">2-way（16/32 Bank）</td>
+<td style="text-align:center"><strong>0-way</strong>（16/32 Bank）</td>
+<td style="text-align:center"><strong>2-way / 4-way</strong>（4–16/32 Bank，未消除）</td>
 </tr>
 <tr>
-<td style="text-align:left">A6000 实测性能（GFLOP/s）</td>
+<td style="text-align:left"><strong>SMEM 总访存指令数 / K-Tile</strong></td>
+<td style="text-align:center"><strong>37 条</strong></td>
+<td style="text-align:center"><strong>88 条</strong>（+137.8%）</td>
+<td style="text-align:center"><strong>68 条</strong>（+83.8%）</td>
+</tr>
+<tr>
+<td style="text-align:left"><strong>内层 <code>FFMA : LDS</code> 指令比</strong></td>
+<td style="text-align:center"><strong><code>16.0 : 1</code></strong></td>
+<td style="text-align:center"><code>6.40 : 1</code></td>
+<td style="text-align:center"><strong><code>8.53 : 1</code></strong></td>
+</tr>
+<tr>
+<td style="text-align:left">寻址整数算术开销</td>
+<td style="text-align:center">低（2 次幂移位）</td>
+<td style="text-align:center">高（<code>%2, /2, *4, *16</code>）</td>
+<td style="text-align:center">中（<code>*133</code> 常量乘加，展开后部分折叠）</td>
+</tr>
+<tr>
+<td style="text-align:left"><strong>A6000 实测性能（GFLOP/s）</strong></td>
 <td style="text-align:center"><strong><code>18,237.3</code></strong></td>
 <td style="text-align:center"><code>16,213.4</code>（-11.1%）</td>
-<td style="text-align:center"><code>16,459.2</code>（-9.7%）</td>
+<td style="text-align:center"><strong><code>16,459.2</code></strong>（-9.7%）</td>
 </tr>
 </tbody>
 </table></div>
-<div class="callout takeaway"><p><strong>本章核心工程法则</strong></p>
+<h3 id="为什么-kernel-8164592比-kernel-7162134略快-2458-gflops">为什么 Kernel 8（<code>16,459.2</code>）比 Kernel 7（<code>16,213.4</code>）略快 245.8 GFLOP/s？</h3>
+<p>从上表可以直接读出精确的微架构原因：</p>
 <ol>
-<li><strong>绝不孤立优化单个 Profiler 计数器</strong>：Nsight Compute 的 “Shared Memory Bank Conflicts” 警告只反映局部微架构事件。当消除 2-way 冲突的代价是将 <code>LDS.128</code> / <code>STS.128</code> 拆散为 4 倍数量的标量指令时，MIO 队列发射瓶颈会远超冲突本身的周期损失。</li>
-<li><strong>用“活跃 Bank 数 × 指令数”双指标评估 SMEM 布局</strong>：衡量 SMEM 优化是否有效，不仅要看冲突路数是否归零，更要算清<strong>每周期活跃 Bank 是否真的增加</strong>以及<strong>是否维持了 128-bit 向量化对齐</strong>。</li>
-<li><strong>下一步方向</strong>：保留 Kernel 6 的 128-bit 向量化骨架，先通过 <strong>Kernel 9（模板参数自动调优）</strong> 寻找 GA102 上最优的 <code>(BM, BN, BK, TM, TN)</code> 组合，再通过 <strong>Kernel 10（Warptiling）</strong> 从 Warp 调度层次彻底重构寄存器与共享内存的数据流。</li>
+<li><strong>MIO 队列压力比 Kernel 7 轻 22.7%</strong>：Kernel 8 在 <code>dotIdx = 0, 2, 4, 6</code> 四个偶数步中抢救下了 <code>4 × LDS.128</code> 与 <code>8 × LDS.64</code>，使每个 K-Tile 的 SMEM 访存指令总数从 Kernel 7 的 88 条降至 <strong>68 条</strong>，<code>FFMA : LDS</code> 发射比由 <code>6.40 : 1</code> 回升至 <code>8.53 : 1</code>。</li>
+<li><strong>省去写端复杂整数算术</strong>：Kernel 8 的读取端无运行时 <code>% 2</code> / <code>/ 2</code> 位拆解，展开后的 <code>dotIdx * 133</code> 可由编译器折叠为立即数偏移，减轻了对 GA102 复用型 INT32/FP32 执行单元的争抢。</li>
+</ol>
+<p>但这些边际优势远远无法弥补它相对 Kernel 6 的三重硬伤（指令数 +83.8%、写端新增 4-way 冲突、读端 6 步恶化至 4-way 冲突），最终性能仍大幅落后 Kernel 6 达 <strong>1,778.1 GFLOP/s</strong>。</p>
+<hr>
+<h2 id="5-工业级零冲突方案推导与工程自检">5. 工业级零冲突方案推导与工程自检</h2>
+<p>既然线性化重排（Kernel 7）破坏线程内连续性、奇数行填充（Kernel 8）破坏 16 字节对齐，现代高性能 CUDA SGEMM（以及 CUTLASS / cuBLAS）如何在<strong>不丢失一条 <code>LDS.128</code> / <code>STS.128</code></strong> 的前提下彻底驯服 Bank Conflict？</p>
+<details class="problem-details"><summary>延伸推导：保留 128-bit 向量化前提下的三种工业级零冲突架构</summary><div class="details-body"><p><strong>方案一：对齐友好的 <code>+4</code> Padding——专治 <code>As</code> 的 2-way 转置写冲突</strong></p>
+<p>虽然 <code>+4</code> Padding 无法消除 32 路全列冲突（$\gcd(132, 32) = 4$），但它对 Kernel 6/7/8 中一直被忽视的 <strong><code>As</code> 转置写 2-way 冲突</strong>却是精确解。将 <code>As</code> 的行宽从 <code>BM = 128</code> 改为 <strong><code>BM + 4 = 132</code></strong>（<code>__shared__ float As[BK * (BM + 4)]</code>）：</p>
+<ul>
+<li><strong>读取端 100% 保留 <code>LDS.128</code></strong>：行首偏移 <code>dotIdx * 132</code> 恒为 4 的倍数（16 字节对齐），读取 <code>As</code> 的 <code>2 × LDS.128</code> 零退化；</li>
+<li><strong>写入端 2-way 冲突彻底清零</strong>：在阶段 A 转置写入 <code>As[(innerColA * 4 + j) * 132 + innerRowA]</code> 时，同一 Warp 内偶 Lane（<code>innerColA = 0</code>）与奇 Lane（<code>innerColA = 1</code>）写入偏移之差从 $4 \times 128 = 512 \equiv 0 \pmod{32}$ 变为：
+\[\Delta\text{idx} = 4 \times 132 = 528 = 16 \times 32 + 16 \equiv \mathbf{16} \pmod{32}\]
+当 16 个偶 Lane 落入 Bank <code>0..15</code> 时，16 个奇 Lane 精准错开至 Bank <code>16..31</code>——单条标量 <code>STS</code> 激活全部 <strong>32 / 32 个 Bank</strong>，<strong>0-way 冲突</strong>！</li>
+</ul>
+<p><strong>方案二：Warp 级分块重排（Warptiling，见 <a href="../k10-warptiling/">Part 10: Kernel 10</a>）</strong></p>
+<p>Kernel 10 将单 Block 缩减为 4 个 Warp（128 线程），每个 Warp 在 <code>WM × WN = 64 × 64</code> 区域内按 <code>WMITER × WNITER</code> 子迭代排布线程网格。这既优化了 <code>LDS.128</code> 在 Warp 内的跨度与广播模式，又把寄存器复用与 <code>FFMA</code> 流水线深度推高到足以完全掩盖残留 SMEM 延迟的区间，在 A6000 上直接跑出 <strong>21,779.3 GFLOP/s（93.7% cuBLAS）</strong>。</p>
+<p><strong>方案三：128-bit 粒度 XOR Swizzling（cuBLAS / CUTLASS / FlashAttention 标准解法）</strong></p>
+<p>不增加任何填充列（零额外 SMEM 容量损耗），将每行按 16 字节（1 个 <code>float4</code> = 4 个连续 Bank）切分为向量块 $\text{vec\_col} \in [0, 31]$，在写入与读取 SMEM 时仅对向量块坐标执行按行异或置换：</p>
+<p>\[\text{phys\_vec\_col} = \text{vec\_col} \oplus (\text{row} \bmod 8)\]</p>
+<ul>
+<li><strong>严格保持 16 字节对齐</strong>：异或作用在 <code>float4</code> 向量块粒度而非单个 <code>float</code> 上，每个向量块内部 4 个连续 <code>float</code> 的物理偏移始终是 4 的倍数，<strong>100% 保留 <code>STS.128</code> 与 <code>LDS.128</code></strong>。</li>
+<li><strong>双射零冲突证明</strong>：在固定 <code>row</code> 下，$f(v) = v \oplus (\text{row} \bmod 8)$ 是集合 $\{0, \dots, 7\}$ 上的双射（不同列绝不碰撞）；在固定 <code>vec_col</code> 下，相邻 8 行（<code>row = 0..7</code>）映射到互异的 8 个 <code>float4</code> 块（覆盖 $8 \times 4 = 32$ 个不同 Bank）。因此无论是按行读取还是按列跨行访问，都能实现 <strong>0-way Conflict + 128 B/cycle 满载带宽</strong>。</li>
+</ul>
+</div></details>
+<details class="problem-details"><summary>工程自检 Q&amp;A：3 个问题检验对 Padding 与 Bank 对齐的掌握</summary><div class="details-body"><p><strong>Q1：如果把 Kernel 8 的 <code>extraCols = 5</code> 改成 <code>extraCols = 1</code>（行宽 129）或 <code>extraCols = 4</code>（行宽 132），<code>Bs</code> 的读冲突能消除吗？性能会如何变化？</strong><br>
+A：都不能消除 <code>Bs</code> 的同行读冲突，因为 <code>dotIdx * (BN + extraCols)</code> 始终是 Warp Uniform 常数。具体表现如下：</p>
+<ul>
+<li>改为 <code>extraCols = 1</code>（行宽 129）：$129 \equiv 1 \pmod 4$ 且 $129 \equiv 1 \pmod{32}$，与 <code>extraCols = 5</code> 在对齐和冲突行为上完全一致（写端仍为 4-way 标量 <code>STS</code>，读端仍为平均 5.5 条混合指令），仅省下 $8 \times 4 \times 4 = 128\text{ B}$ 的 SMEM 空间，实测性能几乎与 <code>extraCols = 5</code> 持平。</li>
+<li>改为 <code>extraCols = 4</code>（行宽 132）：$132 \equiv 0 \pmod 4$，<strong>恢复全部 16B 对齐</strong>！写端可重新改回 0-way 的 <code>1 × STS.128</code>，读端 8 步全部恢复 <code>2 × LDS.128</code>（仍为 2-way 冲突），性能将直接回归 Kernel 6 水平（约 18.2 TFLOP/s），而多出的 <code>extraCols = 4</code> 对 <code>Bs</code> 既无收益也无额外害处。</li>
+</ul>
+<p><strong>Q2：Kernel 8 多分配了 $8 \times 5 \times 4 = 160\text{ B}$ 共享内存，这是导致它比 Kernel 6 慢 9.7% 的原因吗？</strong><br>
+A：不是。Kernel 6 单 Block 占用 8,192 B（8 KB）SMEM，Kernel 8 占用 8,352 B（8.16 KB）。RTX A6000 每个 SM 最多可配置 100 KB SMEM，即使按共享内存计算上限也可容纳 $\lfloor 100 / 8.16 \rfloor = 12$ 个 Block；而实际每 Block 256 线程、每线程占用约 100+ 寄存器，单 SM 驻留 Block 数早已被 65,536 寄存器堆上限锁定在 2 个 Block（仅用 16.3 KB SMEM）。因此这 160 B 对 Occupancy 影响为零，掉速 100% 源自 16B 对齐破坏引发的 MIO 指令膨胀与 4-way 冲突。</p>
+<p><strong>Q3：既然 Kernel 8 的读端 <code>dotIdx = 2, 6</code> 退化成了 4 条 <code>LDS.64</code>，为什么总 Bank 周期数（32 周期）会和 8 条标量 <code>LDS</code> 一样多，甚至比 <code>2 × LDS.128</code>（16 周期）多出一倍？</strong><br>
+A：关键在硬件子事务宽度与广播机制的交互。<code>LDS.128</code> 每相仅仲裁 8 个线程（<code>threadCol = 0..7</code>），步长 8 在 8 线程中仅产生 2-way 冲突，激活 16/32 Bank；而 <code>LDS.64</code> 每相仲裁 16 个线程（<code>threadCol = 0..15</code>），全部 16 个互异地址同时竞争，每 4 个线程（<code>k, k+4, k+8, k+12</code>）撞入同一对 Bank，触发 <strong>4-way 冲突</strong>、仅激活 8/32 Bank，每条 <code>LDS.64</code> 的有效数据吞吐折半，4 条合计正好消耗 32 个 Bank 周期（与 8 条 4-way 标量 <code>LDS</code> 的 Bank 周期打平，仅胜在 MIO 发射指令数少一半）。</p>
+</div></details>
+<hr>
+<div class="takeaway">
+<p><strong>Kernel 7 &amp; Kernel 8 负优化对照总结与下一步路线</strong></p>
+<ol>
+<li><strong>对齐优先于盲目消冲突</strong>：在 GPU 上，128-bit 向量化指令（<code>LDS.128</code> / <code>STS.128</code>）对 MIO 队列与发射带宽的贡献远大于消除 2-way Bank Conflict 的边际收益。任何破坏 16 字节对齐的标量列填充（奇数 Padding）都会得不偿失。</li>
+<li><strong>先分清访问维度再选布局工具</strong>：行尾 Padding 只对<strong>跨行访问</strong>生效，对<strong>同行跨步访问</strong>的偏移是 Warp Uniform 常数，数学上严格无效。若需在不丢 <code>LDS.128</code> 的前提下同时解决跨行与跨列冲突，应使用 <code>+4</code> 对齐填充（仅适用于 2-way 场景如 <code>As</code> 转置写）或 <strong>128-bit 粒度 XOR Swizzling</strong>。</li>
+<li><strong>继续主线优化</strong>：明确“必须守住 Kernel 6 的 128-bit 向量化骨架”后，进入 <strong><a href="../k9-autotuning/">Part 9：Kernel 9 模板化超参数自动调优 →</a></strong>，系统探索 GA102 上 <code>(BM, BN, BK, TM, TN)</code> 与 <code>static_assert</code> 硬件守卫的最优组合；或回看 <strong><a href="../k7-bank-conflicts/">Part 7：Kernel 7 线性化重排对照</a></strong> 完整串联两类 SMEM 负优化的微架构证据链。</li>
 </ol>
 </div>
 </article>
@@ -203,7 +535,7 @@ Kernel 6 中原本 0 冲突的 1 条 <code>STS.128</code>，在 Kernel 8 里直�
         <a class="pager-card next" href="../k9-autotuning/"><span class="pager-dir">下一章 (Part 9) →</span><span class="pager-title">K9：模板化自动调优</span></a>
       </nav>
     </main>
-    <aside class="toc-sidebar" aria-label="本页目录"><div class="toc-title">本页目录</div><ul class="toc-list"><li class="toc-h2"><a href="#1-交互实验32-bank-模映射与-padding-对齐的根本矛盾">1. 交互实验：32-Bank 模映射与 Padding 对齐的根本矛盾</a></li><li class="toc-h2"><a href="#2-kernel-8-深度剖析extracols-5-的三重微架构陷阱">2. Kernel 8 深度剖析：extraCols = 5 的三重微架构陷阱</a></li><li class="toc-h3"><a href="#陷阱一全-warp-公共常数无法消除行内冲突">陷阱一：全 Warp 公共常数无法消除行内冲突</a></li><li class="toc-h3"><a href="#陷阱二133-不是-4-的倍数击碎-16-字节对齐并诱发-4-way-写冲突">陷阱二：133 不是 4 的倍数，击碎 16 字节对齐并诱发 4-way 写冲突</a></li><li class="toc-h3"><a href="#陷阱三与-scriptsbankcalcpy-的建模错配">陷阱三：与 scripts/bank_calc.py 的建模错配</a></li><li class="toc-h2"><a href="#3-kernel-6-7-8-微架构指标全景对比与工程启示">3. Kernel 6 / 7 / 8 微架构指标全景对比与工程启示</a></li></ul></aside>
+    <aside class="toc-sidebar" aria-label="本页目录"><div class="toc-title">本页目录</div><ul class="toc-list"><li class="toc-h2"><a href="#1-数论第一性原理奇偶对齐互斥定理与交互模拟">1. 数论第一性原理：奇偶对齐互斥定理与交互模拟</a></li><li class="toc-h3"><a href="#交互实验动手验证-32-bank-冲突与-float4-对齐的互斥边界">交互实验：动手验证 32-Bank 冲突与 float4 对齐的互斥边界</a></li><li class="toc-h2"><a href="#2-kernel-8-完整源码与-runnercu-启动几何核查">2. Kernel 8 完整源码与 runner.cu 启动几何核查</a></li><li class="toc-h3"><a href="#启动配置与共享内存占用核查upstreamsrcrunnercu-第-265287-行">启动配置与共享内存占用核查（upstream/src/runner.cu 第 265–287 行）</a></li><li class="toc-h2"><a href="#3-extracols-5-的三重微架构陷阱全链路数学剖析">3. extraCols = 5 的三重微架构陷阱（全链路数学剖析）</a></li><li class="toc-h3"><a href="#31-陷阱一全-warp-公共常数无法消除行内读冲突">3.1 陷阱一：全 Warp 公共常数无法消除行内读冲突</a></li><li class="toc-h3"><a href="#32-陷阱二133-击碎-16b-对齐写端-4-way-冲突与读端三态退化">3.2 陷阱二：133 击碎 16B 对齐——写端 4-way 冲突与读端三态退化</a></li><li class="toc-h3"><a href="#33-陷阱三scriptsbankcalcpy-的跨行建模错配与源码勘误">3.3 陷阱三：scripts/bank_calc.py 的跨行建模错配与源码勘误</a></li><li class="toc-h2"><a href="#4-算术强度mio-指令账本与-k6-k7-k8-全景对照">4. 算术强度、MIO 指令账本与 K6 / K7 / K8 全景对照</a></li><li class="toc-h3"><a href="#为什么-kernel-8164592比-kernel-7162134略快-2458-gflops">为什么 Kernel 8（16,459.2）比 Kernel 7（16,213.4）略快 245.8 GFLOP/s？</a></li><li class="toc-h2"><a href="#5-工业级零冲突方案推导与工程自检">5. 工业级零冲突方案推导与工程自检</a></li></ul></aside>
   </div>
   <div class="lightbox" id="imgLightbox" hidden><img id="lightboxImg" src="" alt="" /></div>
   <script src="../../assets/app.js"></script>

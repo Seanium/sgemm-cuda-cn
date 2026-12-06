@@ -63,114 +63,737 @@
           <a href="../../k11-double-buffering/">切换至完整译文版 →</a>
         </div>
       </header>
-      <article class="prose"><p>Kernel 10（Warptiling）已经把手写 CUDA SGEMM 推到了 <strong>21,779.3 GFLOP/s</strong>（RTX A6000 上 cuBLAS 的 <strong>93.7%</strong>）。从这里迈入深水区的第一站，是上游仓库中的 <strong><code>11_kernel_double_buffering.cuh</code></strong>——看似理所应当的“双缓冲重叠计算与访存”，为什么在 A6000 上反而暴跌 <strong>20.7%</strong>（降至 17,278.3 GFLOP/s）？</p>
-<p>本章从单缓冲屏障排空的硬件停顿模型出发，通过三阶段错相时间线与 GA102 子分区（Sub-core）调度器账本，定量解释 Kernel 11 与其自动调优脚本 <code>kernel_11_autotuner.sh</code> 背后的双杀机制。</p>
-<h2 id="为什么需要双缓冲单缓冲主循环的硬件停顿模型">为什么需要双缓冲？单缓冲主循环的硬件停顿模型</h2>
-<p>在 Kernel 10 的主循环中，每个 <code>BK</code> 迭代严格服从“<strong>加载 $\rightarrow$ 屏障 $\rightarrow$ 计算 $\rightarrow$ 屏障</strong>”的串行节拍：</p>
+      <article class="prose"><p>在 <a href="../k10-warptiling/">Kernel 10（Warptiling）</a> 中，手写 CUDA SGEMM 在 RTX A6000 上已达到 <strong>21,779.3 GFLOP/s</strong>（cuBLAS 的 <strong>93.7%</strong>）。上游仓库紧接着给出了首个双缓冲内核 <code>src/kernels/11_kernel_double_buffering.cuh</code>——然而在完全相同的 $4096 \times 4096 \times 4096$ FP32 基准测试中，它不仅没有逼近 cuBLAS，吞吐量反而暴跌 <strong>20.7%</strong>，跌至 <strong>17,278.3 GFLOP/s</strong>（74.3% cuBLAS），甚至低于早期的 <a href="../k6-vectorize/">Kernel 6</a>。</p>
+<div class="table-wrap"><table>
+<thead>
+<tr>
+<th style="text-align:left">Kernel（RTX A6000, $4096^3$ FP32）</th>
+<th style="text-align:center">实测吞吐量 (GFLOP/s)</th>
+<th style="text-align:center">相对 cuBLAS 比例</th>
+<th style="text-align:center">相对 Kernel 10 变化</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td style="text-align:left">Kernel 6：Vectorized Mem Access</td>
+<td style="text-align:center"><code>18,237.3</code></td>
+<td style="text-align:center">78.4%</td>
+<td style="text-align:center">−16.3%</td>
+</tr>
+<tr>
+<td style="text-align:left">Kernel 9：Autotuning</td>
+<td style="text-align:center"><code>19,721.0</code></td>
+<td style="text-align:center">84.8%</td>
+<td style="text-align:center">−9.5%</td>
+</tr>
+<tr>
+<td style="text-align:left">Kernel 10：Warptiling</td>
+<td style="text-align:center"><code>21,779.3</code></td>
+<td style="text-align:center">93.7%</td>
+<td style="text-align:center">基准（0.0%）</td>
+</tr>
+<tr>
+<td style="text-align:left"><strong>Kernel 11：Double Buffering</strong></td>
+<td style="text-align:center"><strong><code>17,278.3</code></strong></td>
+<td style="text-align:center"><strong>74.3%</strong></td>
+<td style="text-align:center"><strong>−20.7%（−4,501.0）</strong></td>
+</tr>
+<tr>
+<td style="text-align:left">Kernel 0：cuBLAS</td>
+<td style="text-align:center"><code>23,249.6</code></td>
+<td style="text-align:center">100.0%</td>
+<td style="text-align:center">+6.8%</td>
+</tr>
+</tbody>
+</table></div>
+<p>更反直觉的是：Kernel 11 默认配置（<code>BM=128, BN=256, BK=16</code>）的全局内存算术强度高达 <strong>42.67 FLOP/B</strong>（显著高于 Kernel 10 的 32.00 FLOP/B），共享内存算术强度也与 Kernel 10 完全持平（2.67 FLOP/B）。本章直接从 <code>11_kernel_double_buffering.cuh</code> 源码、GA102（Ampere <code>sm_86</code>）子核微架构与 <code>scripts/kernel_11_autotuner.sh</code> 调优脚本出发，逐项推导其索引映射、算术强度、三阶段屏障关键路径、寄存器并集膨胀与 32-Bank 冲突，精确还原这 <strong>−20.7%</strong> 的性能去向。</p>
+<hr>
+<h2 id="1-双缓冲的硬件动机单缓冲主循环的屏障停顿模型">1. 双缓冲的硬件动机：单缓冲主循环的屏障停顿模型</h2>
+<p>在 Kernel 10 的单缓冲主循环中，每个 <code>BK</code> 分块迭代严格串行执行“加载 $\rightarrow$ 屏障 $\rightarrow$ 计算 $\rightarrow$ 屏障”四步节拍：</p>
 <pre><code class="hljs language-text">Kernel 10（单缓冲，所有 Warp 同步交替）：
 [Load Tile 0] ─sync─▶ [Compute Tile 0] ─sync─▶ [Load Tile 1] ─sync─▶ [Compute Tile 1] ─sync─▶ ...
 |&lt;── T_load ─&gt;|       |&lt;─── T_comp ──&gt;|       |&lt;── T_load ─&gt;|       |&lt;─── T_comp ──&gt;|
 </code></pre>
-<p>以 <code>BM = 128, BN = 128, BK = 16</code> 为例，单个 Blocktile 的算术与访存规模如下：</p>
-<p>\[
-\text{FLOPs}_{\text{tile}} = 2 \cdot BM \cdot BN \cdot BK = 2 \times 128 \times 128 \times 16 = 524{,}288\text{ FLOPs} \quad (262{,}144\text{ FMA})
-\]</p>
-<p>\[
-\text{Bytes}_{\text{GMEM,tile}} = (BM \cdot BK + BK \cdot BN) \times 4\text{ B} = 4{,}096 \times 4\text{ B} = 16{,}384\text{ B} = 16\text{ KB}
-\]</p>
-<p>此时块级算术强度高达 $524{,}288 / 16{,}384 = 32\text{ FLOP/B}$，在 RTX A6000（GDDR6 带宽 768 GB/s，cuBLAS 实测算力 23.25 TFLOP/s，硬件平衡点约为 $23.25\text{ T} / 0.768\text{ T} \approx 30.3\text{ FLOP/B}$）上已进入算力受限区。然而，即使 $T_{\text{comp}} > T_{\text{load}}$，单缓冲仍存在不可回避的硬件空泡：</p>
+<p>即便计算时间 $T_{\text{comp}}$ 远大于单块加载时间 $T_{\text{load}}$，单缓冲仍会产生两类无法消除的微架构空泡：</p>
 <ol>
-<li><strong>屏障排空开销（Barrier Drain）</strong>：每次 <code>Load</code> 结束后的 <code>__syncthreads()</code> 必须等待线程块内<strong>最慢的那一条 L2/DRAM 缓存行</strong>返回（通常 200–400 周期），期间所有已经拿到数据的 Warp 全部处于 <code>Stall Barrier</code> 状态，FP32 ALU 完全空闲。</li>
-<li><strong>指令流串行化</strong>：由于 <code>As</code> / <code>Bs</code> 只有一份槽位，硬件无法在当前分块还在计算时提前发射下一个分块的 <code>LDG</code> 请求，因此单缓冲的总耗时为串行相加：</li>
+<li><strong>屏障排空开销</strong>（Barrier Drain）：每次 <code>loadFromGmem</code> 末尾的 <code>__syncthreads()</code> 必须等待线程块内最慢的一条 L2/DRAM 缓存行返回（典型延迟 200–400 周期）。在此期间，已拿到数据的 Warp 全部卡在 <code>Stall Barrier</code>，FP32 ALU 完全闲置。</li>
+<li><strong>指令流串行化</strong>：由于 <code>As</code> / <code>Bs</code> 只有一份片上存储槽位，硬件无法在当前分块仍在被 <code>processFromSmem</code> 消费时提前发射下一分块的 <code>LDG</code> 请求，计算完成后还必须再经历一次 <code>__syncthreads()</code> 防止覆写。</li>
 </ol>
+<div class="formula-card">
+<div class="box-label">时序模型 · 单缓冲 vs 理想两级双缓冲</div>
+<p>设 $K$ 维共划分为 $N_{\text{tiles}} = K / B_K$ 个分块，单次 <code>__syncthreads()</code> 同步开销为 $T_{\text{sync}}$。单缓冲主循环总耗时为各阶段严格串行相加：</p>
 <p>\[
-T_{\text{single}}(N_{\text{tiles}}) = N_{\text{tiles}} \cdot (T_{\text{load}} + T_{\text{comp}} + 2 T_{\text{sync}})
+T_{\text{single}}(N_{\text{tiles}}) = N_{\text{tiles}} \cdot \big(T_{\text{load}} + T_{\text{comp}} + 2\,T_{\text{sync}}\big)
 \]</p>
-<p>而理想两级双缓冲（分配两份 SMEM 槽位 <code>B0</code> 与 <code>B1</code>）允许在计算当前槽位的同时后台预取下一槽位，理想总耗时收敛至两者的最大值：</p>
+<p>若在 Shared Memory 中分配两份独立槽位 <code>B0</code>、<code>B1</code>，在消费当前槽位的同时后台预取下一槽位，则理想两级流水线耗时收敛至两者的较大值（加上首块预热与末块收尾）：</p>
 <p>\[
-T_{\text{double,ideal}}(N_{\text{tiles}}) \approx T_{\text{load}} + (N_{\text{tiles}} - 1) \cdot \max(T_{\text{load}}, T_{\text{comp}}) + T_{\text{comp}}
+T_{\text{double,ideal}}(N_{\text{tiles}}) \approx T_{\text{load}} + (N_{\text{tiles}} - 1)\cdot \max(T_{\text{load}}, T_{\text{comp}}) + T_{\text{comp}} + N_{\text{tiles}}\cdot T_{\text{sync}}
 \]</p>
-<p>当 $T_{\text{comp}} \ge T_{\text{load}}$ 时，GMEM 加载延迟理论上可以被<strong>完全隐藏</strong>在计算周期背后。</p>
-<div class="callout takeaway"><p><strong>硬件第一性原理</strong>：双缓冲能否带来真实加速，取决于两个严苛前提：（1）SMEM 翻倍不能把 SM 占用率压垮到无法隐藏指令发射延迟；（2）负责预取的操作本身不能抢占过多 Warp 调度槽或引入额外的串行同步阶段。Kernel 11 恰好同时踩中了这两个陷阱。</p>
+<p>当 $T_{\text{comp}} \ge T_{\text{load}}$ 时，加载阶段理论上可被完全隐藏在计算周期背后，理论加速比上界为：</p>
+<p>\[
+S_{\text{ideal}} = \lim_{N_{\text{tiles}} \to \infty} \frac{T_{\text{load}} + T_{\text{comp}} + 2\,T_{\text{sync}}}{\max(T_{\text{load}}, T_{\text{comp}}) + T_{\text{sync}}} \approx 1 + \frac{T_{\text{load}}}{T_{\text{comp}}}
+\]</p>
+</div>
+<p>Simon Boehm 在原著工作日志末尾的“Work in Progress: Kernel 11”一节指出，工业级库（如 CUTLASS）实际上在<strong>两个存储层级</strong>同时实施双缓冲：<strong>GMEM $\Rightarrow$ SMEM</strong> 与 <strong>SMEM $\Rightarrow$ Register File</strong>；同时结合 Hopper 架构的 Warp 专业化（Warp Specialization，允许部分 Warp 主动削减寄存器配额）以及绕过寄存器的直接 GMEM $\Rightarrow$ SMEM 拷贝指令来压低寄存器压力。Kernel 11 正是作者在 Ampere 上尝试用纯软件分支实现 GMEM $\Rightarrow$ SMEM 双缓冲的一次硬核实验。</p>
+<div class="intuition-box">
+<div class="box-label">第一性原理判断</div>
+<p>双缓冲绝不是“免费午餐”。它能否兑现正收益，取决于两个硬约束：<strong>第一</strong>，共享内存翻倍不能把 SM 驻留线程块数压垮到无法隐藏指令延迟；<strong>第二</strong>，负责预取的路径不能挤占计算 Warp 的调度槽位或拉长串行屏障链。Kernel 11 恰好同时撞碎了这两条红线。</p>
 </div>
 <hr>
-<h2 id="kernel-11-深潜半块错相分工为何反而暴跌-207">Kernel 11 深潜：半块错相分工为何反而暴跌 20.7%？</h2>
-<p>上游仓库的 <code>11_kernel_double_buffering.cuh</code> 在 4096×4096 基准测试中仅跑出 <strong>17,278.3 GFLOP/s（74.3% cuBLAS）</strong>，比未做双缓冲的 Kernel 10（21,779.3 GFLOP/s）整整慢了 <strong>20.7%</strong>。许多初学者直觉上会以为“加了双缓冲怎么反而更慢？”——只要把它的三阶段同步时间线与 GA102 的 SM 资源账算清楚，答案会精确得令人惊讶。</p>
-<h3 id="1-kernel-11-的三阶段错相执行时间线">1. Kernel 11 的三阶段错相执行时间线</h3>
-<p>Kernel 11 通过 <code>bool doubleBufferIdx = threadIdx.x &gt;= (NUM_THREADS / 2)</code> 将 256 个线程（8 个 Warp）平分为 <strong>Half 0（Warp 0–3）</strong> 与 <strong>Half 1（Warp 4–7）</strong>。由于每个 Warp 都负责矩阵 <code>C</code> 中互不重叠的一块 <code>WM × WN</code> 输出区域，Half 0 与 Half 1 <strong>都必须对所有分块执行计算</strong>，无法像 Hopper Warp Specialization 那样“一半只读、一半只算”。因此，作者设计了一个步长为 <code>2 * BK</code>、包含 3 个 <code>__syncthreads()</code> 的错相周期：</p>
+<h2 id="2-kernel-11-源码全解与三级分块几何映射">2. Kernel 11 源码全解与三级分块几何映射</h2>
+<p>上游 <code>src/kernels/11_kernel_double_buffering.cuh</code> 沿用了 Kernel 10 的三级分块框架（Block $\rightarrow$ Warp $\rightarrow$ Thread），核心改动是将 <code>As</code> / <code>Bs</code> 容量翻倍，并将整个 Thread Block 对半劈为 <code>Half 0</code> 与 <code>Half 1</code> 两组 Warp 交替执行加载与计算。</p>
+<h3 id="21-设备端辅助函数dbloadfromgmem-与-dbprocessfromsmem">2.1 设备端辅助函数：<code>db::loadFromGmem</code> 与 <code>db::processFromSmem</code></h3>
+<pre><code class="hljs language-cpp"><span class="hljs-keyword">namespace</span> db {
+
+<span class="hljs-keyword">template</span> &lt;<span class="hljs-type">const</span> <span class="hljs-type">int</span> BM, <span class="hljs-type">const</span> <span class="hljs-type">int</span> BN, <span class="hljs-type">const</span> <span class="hljs-type">int</span> BK, <span class="hljs-type">const</span> <span class="hljs-type">int</span> rowStrideA,
+          <span class="hljs-type">const</span> <span class="hljs-type">int</span> rowStrideB&gt;
+<span class="hljs-function">__device__ <span class="hljs-type">void</span> <span class="hljs-title">loadFromGmem</span><span class="hljs-params">(<span class="hljs-type">const</span> <span class="hljs-type">int</span> N, <span class="hljs-type">const</span> <span class="hljs-type">int</span> K, <span class="hljs-type">float</span> *A, <span class="hljs-type">float</span> *B,
+                             <span class="hljs-type">float</span> *As, <span class="hljs-type">float</span> *Bs, <span class="hljs-type">const</span> <span class="hljs-type">int</span> innerRowA,
+                             <span class="hljs-type">const</span> <span class="hljs-type">int</span> innerColA, <span class="hljs-type">const</span> <span class="hljs-type">int</span> innerRowB,
+                             <span class="hljs-type">const</span> <span class="hljs-type">int</span> innerColB)</span> </span>{
+  <span class="hljs-keyword">for</span> (uint offset = <span class="hljs-number">0</span>; offset + rowStrideA &lt;= BM; offset += rowStrideA) {
+    float4 tmp = <span class="hljs-keyword">reinterpret_cast</span>&lt;float4 *&gt;(
+        &amp;A[(innerRowA + offset) * K + innerColA * <span class="hljs-number">4</span>])[<span class="hljs-number">0</span>];
+    <span class="hljs-comment">// transpose A while storing it</span>
+    As[(innerColA * <span class="hljs-number">4</span> + <span class="hljs-number">0</span>) * BM + innerRowA + offset] = tmp.x;
+    As[(innerColA * <span class="hljs-number">4</span> + <span class="hljs-number">1</span>) * BM + innerRowA + offset] = tmp.y;
+    As[(innerColA * <span class="hljs-number">4</span> + <span class="hljs-number">2</span>) * BM + innerRowA + offset] = tmp.z;
+    As[(innerColA * <span class="hljs-number">4</span> + <span class="hljs-number">3</span>) * BM + innerRowA + offset] = tmp.w;
+  }
+
+  <span class="hljs-keyword">for</span> (uint offset = <span class="hljs-number">0</span>; offset + rowStrideB &lt;= BK; offset += rowStrideB) {
+    <span class="hljs-keyword">reinterpret_cast</span>&lt;float4 *&gt;(
+        &amp;Bs[(innerRowB + offset) * BN + innerColB * <span class="hljs-number">4</span>])[<span class="hljs-number">0</span>] =
+        <span class="hljs-keyword">reinterpret_cast</span>&lt;float4 *&gt;(
+            &amp;B[(innerRowB + offset) * N + innerColB * <span class="hljs-number">4</span>])[<span class="hljs-number">0</span>];
+  }
+}
+
+<span class="hljs-keyword">template</span> &lt;<span class="hljs-type">const</span> <span class="hljs-type">int</span> BM, <span class="hljs-type">const</span> <span class="hljs-type">int</span> BN, <span class="hljs-type">const</span> <span class="hljs-type">int</span> BK, <span class="hljs-type">const</span> <span class="hljs-type">int</span> WM, <span class="hljs-type">const</span> <span class="hljs-type">int</span> WN,
+          <span class="hljs-type">const</span> <span class="hljs-type">int</span> WMITER, <span class="hljs-type">const</span> <span class="hljs-type">int</span> WNITER, <span class="hljs-type">const</span> <span class="hljs-type">int</span> WSUBM, <span class="hljs-type">const</span> <span class="hljs-type">int</span> WSUBN,
+          <span class="hljs-type">const</span> <span class="hljs-type">int</span> TM, <span class="hljs-type">const</span> <span class="hljs-type">int</span> TN&gt;
+<span class="hljs-function">__device__ <span class="hljs-type">void</span>
+<span class="hljs-title">processFromSmem</span><span class="hljs-params">(<span class="hljs-type">float</span> *regM, <span class="hljs-type">float</span> *regN, <span class="hljs-type">float</span> *threadResults, <span class="hljs-type">const</span> <span class="hljs-type">float</span> *As,
+                <span class="hljs-type">const</span> <span class="hljs-type">float</span> *Bs, <span class="hljs-type">const</span> uint warpRow, <span class="hljs-type">const</span> uint warpCol,
+                <span class="hljs-type">const</span> uint threadRowInWarp, <span class="hljs-type">const</span> uint threadColInWarp)</span> </span>{
+  <span class="hljs-keyword">for</span> (uint dotIdx = <span class="hljs-number">0</span>; dotIdx &lt; BK; ++dotIdx) {
+    <span class="hljs-comment">// populate registers for whole warptile</span>
+    <span class="hljs-keyword">for</span> (uint wSubRowIdx = <span class="hljs-number">0</span>; wSubRowIdx &lt; WMITER; ++wSubRowIdx) {
+      <span class="hljs-keyword">for</span> (uint i = <span class="hljs-number">0</span>; i &lt; TM; ++i) {
+        regM[wSubRowIdx * TM + i] =
+            As[(dotIdx * BM) + warpRow * WM + wSubRowIdx * WSUBM +
+               threadRowInWarp * TM + i];
+      }
+    }
+    <span class="hljs-keyword">for</span> (uint wSubColIdx = <span class="hljs-number">0</span>; wSubColIdx &lt; WNITER; ++wSubColIdx) {
+      <span class="hljs-keyword">for</span> (uint i = <span class="hljs-number">0</span>; i &lt; TN; ++i) {
+        regN[wSubColIdx * TN + i] =
+            Bs[(dotIdx * BN) + warpCol * WN + wSubColIdx * WSUBN +
+               threadColInWarp * TN + i];
+      }
+    }
+
+    <span class="hljs-comment">// execute warptile matmul</span>
+    <span class="hljs-keyword">for</span> (uint wSubRowIdx = <span class="hljs-number">0</span>; wSubRowIdx &lt; WMITER; ++wSubRowIdx) {
+      <span class="hljs-keyword">for</span> (uint wSubColIdx = <span class="hljs-number">0</span>; wSubColIdx &lt; WNITER; ++wSubColIdx) {
+        <span class="hljs-comment">// calculate per-thread results</span>
+        <span class="hljs-keyword">for</span> (uint resIdxM = <span class="hljs-number">0</span>; resIdxM &lt; TM; ++resIdxM) {
+          <span class="hljs-keyword">for</span> (uint resIdxN = <span class="hljs-number">0</span>; resIdxN &lt; TN; ++resIdxN) {
+            threadResults[(wSubRowIdx * TM + resIdxM) * (WNITER * TN) +
+                          (wSubColIdx * TN) + resIdxN] +=
+                regM[wSubRowIdx * TM + resIdxM] *
+                regN[wSubColIdx * TN + resIdxN];
+          }
+        }
+      }
+    }
+  }
+}
+
+} <span class="hljs-comment">// namespace db</span>
+</code></pre>
+<h3 id="22-核函数主体sgemmdoublebuffering含三阶段主循环与写回">2.2 核函数主体：<code>sgemmDoubleBuffering</code>（含三阶段主循环与写回）</h3>
+<pre><code class="hljs language-cpp"><span class="hljs-keyword">template</span> &lt;<span class="hljs-type">const</span> <span class="hljs-type">int</span> BM, <span class="hljs-type">const</span> <span class="hljs-type">int</span> BN, <span class="hljs-type">const</span> <span class="hljs-type">int</span> BK, <span class="hljs-type">const</span> <span class="hljs-type">int</span> WM, <span class="hljs-type">const</span> <span class="hljs-type">int</span> WN,
+          <span class="hljs-type">const</span> <span class="hljs-type">int</span> WNITER, <span class="hljs-type">const</span> <span class="hljs-type">int</span> TM, <span class="hljs-type">const</span> <span class="hljs-type">int</span> TN, <span class="hljs-type">const</span> <span class="hljs-type">int</span> NUM_THREADS&gt;
+__global__ <span class="hljs-type">void</span> __launch_bounds__(NUM_THREADS)
+    <span class="hljs-built_in">sgemmDoubleBuffering</span>(<span class="hljs-type">const</span> <span class="hljs-type">int</span> M, <span class="hljs-type">const</span> <span class="hljs-type">int</span> N, <span class="hljs-type">const</span> <span class="hljs-type">int</span> K,
+                         <span class="hljs-type">const</span> <span class="hljs-type">float</span> alpha, <span class="hljs-type">float</span> *A, <span class="hljs-type">float</span> *B, <span class="hljs-type">float</span> beta,
+                         <span class="hljs-type">float</span> *C) {
+  <span class="hljs-type">const</span> uint cRow = blockIdx.y;
+  <span class="hljs-type">const</span> uint cCol = blockIdx.x;
+
+  <span class="hljs-comment">// Placement of the warp in the threadblock tile</span>
+  <span class="hljs-type">const</span> uint warpIdx = threadIdx.x / WARPSIZE; <span class="hljs-comment">// the warp this thread is in</span>
+  <span class="hljs-type">const</span> uint warpCol = warpIdx % (BN / WN);
+  <span class="hljs-type">const</span> uint warpRow = warpIdx / (BN / WN);
+
+  <span class="hljs-comment">// size of the warp subtile</span>
+  <span class="hljs-keyword">constexpr</span> uint WMITER = (WM * WN) / (WARPSIZE * TM * TN * WNITER);
+  <span class="hljs-keyword">constexpr</span> uint WSUBM = WM / WMITER; <span class="hljs-comment">// 64/2=32</span>
+  <span class="hljs-keyword">constexpr</span> uint WSUBN = WN / WNITER; <span class="hljs-comment">// 32/2=16</span>
+
+  <span class="hljs-comment">// Placement of the thread in the warp subtile</span>
+  <span class="hljs-type">const</span> uint threadIdxInWarp = threadIdx.x % WARPSIZE;         <span class="hljs-comment">// [0, 31]</span>
+  <span class="hljs-type">const</span> uint threadColInWarp = threadIdxInWarp % (WSUBN / TN); <span class="hljs-comment">// i%(16/4)</span>
+  <span class="hljs-type">const</span> uint threadRowInWarp = threadIdxInWarp / (WSUBN / TN); <span class="hljs-comment">// i/4</span>
+
+  <span class="hljs-comment">// allocate space for the current blocktile in SMEM</span>
+  __shared__ <span class="hljs-type">float</span> As[<span class="hljs-number">2</span> * BM * BK];
+  __shared__ <span class="hljs-type">float</span> Bs[<span class="hljs-number">2</span> * BK * BN];
+
+  <span class="hljs-comment">// setup double buffering split</span>
+  <span class="hljs-type">bool</span> doubleBufferIdx = threadIdx.x &gt;= (NUM_THREADS / <span class="hljs-number">2</span>);
+
+  <span class="hljs-comment">// Move blocktile to beginning of A&#x27;s row and B&#x27;s column</span>
+  A += cRow * BM * K;
+  B += cCol * BN;
+  <span class="hljs-comment">// Move C_ptr to warp&#x27;s output tile</span>
+  C += (cRow * BM + warpRow * WM) * N + cCol * BN + warpCol * WN;
+
+  <span class="hljs-comment">// calculating the indices that this thread will load into SMEM</span>
+  <span class="hljs-comment">// for the loading, we&#x27;re pretending like there&#x27;s half as many threads</span>
+  <span class="hljs-comment">// as there actually are</span>
+  <span class="hljs-type">const</span> uint innerRowA = (threadIdx.x % (NUM_THREADS / <span class="hljs-number">2</span>)) / (BK / <span class="hljs-number">4</span>);
+  <span class="hljs-type">const</span> uint innerColA = (threadIdx.x % (NUM_THREADS / <span class="hljs-number">2</span>)) % (BK / <span class="hljs-number">4</span>);
+  <span class="hljs-keyword">constexpr</span> uint rowStrideA = ((NUM_THREADS / <span class="hljs-number">2</span>) * <span class="hljs-number">4</span>) / BK;
+  <span class="hljs-type">const</span> uint innerRowB = (threadIdx.x % (NUM_THREADS / <span class="hljs-number">2</span>)) / (BN / <span class="hljs-number">4</span>);
+  <span class="hljs-type">const</span> uint innerColB = (threadIdx.x % (NUM_THREADS / <span class="hljs-number">2</span>)) % (BN / <span class="hljs-number">4</span>);
+  <span class="hljs-keyword">constexpr</span> uint rowStrideB = (NUM_THREADS / <span class="hljs-number">2</span>) / (BN / <span class="hljs-number">4</span>);
+
+  <span class="hljs-comment">// allocate thread-local cache for results in registerfile</span>
+  <span class="hljs-type">float</span> threadResults[WMITER * TM * WNITER * TN] = {<span class="hljs-number">0.0</span>};
+  <span class="hljs-comment">// we cache into registers on the warptile level</span>
+  <span class="hljs-type">float</span> regM[WMITER * TM] = {<span class="hljs-number">0.0</span>};
+  <span class="hljs-type">float</span> regN[WNITER * TN] = {<span class="hljs-number">0.0</span>};
+
+  <span class="hljs-keyword">if</span> (doubleBufferIdx == <span class="hljs-number">0</span>) {
+    <span class="hljs-comment">// load first (B0)</span>
+    db::<span class="hljs-built_in">loadFromGmem</span>&lt;BM, BN, BK, rowStrideA, rowStrideB&gt;(
+        N, K, A, B, As, Bs, innerRowA, innerColA, innerRowB, innerColB);
+  }
+  __syncthreads();
+
+  <span class="hljs-comment">// outer-most loop over block tiles</span>
+  <span class="hljs-keyword">for</span> (uint bkIdx = <span class="hljs-number">0</span>; bkIdx &lt; K; bkIdx += <span class="hljs-number">2</span> * BK) {
+    <span class="hljs-keyword">if</span> (doubleBufferIdx == <span class="hljs-number">0</span>) {
+      <span class="hljs-comment">// process current (B0)</span>
+      db::<span class="hljs-built_in">processFromSmem</span>&lt;BM, BN, BK, WM, WN, WMITER, WNITER, WSUBM, WSUBN, TM,
+                          TN&gt;(regM, regN, threadResults, As, Bs, warpRow,
+                              warpCol, threadRowInWarp, threadColInWarp);
+      __syncthreads();
+
+      <span class="hljs-comment">// process current+1 (B1)</span>
+      <span class="hljs-keyword">if</span> (bkIdx + BK &lt; K) {
+        db::<span class="hljs-built_in">processFromSmem</span>&lt;BM, BN, BK, WM, WN, WMITER, WNITER, WSUBM, WSUBN,
+                            TM, TN&gt;(regM, regN, threadResults, As + (BM * BK),
+                                    Bs + (BK * BN), warpRow, warpCol,
+                                    threadRowInWarp, threadColInWarp);
+      }
+      __syncthreads();
+
+      <span class="hljs-comment">// load current + 2 (B0)</span>
+      <span class="hljs-keyword">if</span> (bkIdx + <span class="hljs-number">2</span> * BK &lt; K) {
+        db::<span class="hljs-built_in">loadFromGmem</span>&lt;BM, BN, BK, rowStrideA, rowStrideB&gt;(
+            N, K, A + <span class="hljs-number">2</span> * BK, B + <span class="hljs-number">2</span> * BK * N, As, Bs, innerRowA, innerColA,
+            innerRowB, innerColB);
+      }
+    } <span class="hljs-keyword">else</span> {
+      <span class="hljs-comment">// load current + 1 (B1)</span>
+      <span class="hljs-keyword">if</span> (bkIdx + BK &lt; K) {
+        db::<span class="hljs-built_in">loadFromGmem</span>&lt;BM, BN, BK, rowStrideA, rowStrideB&gt;(
+            N, K, A + BK, B + BK * N, As + (BM * BK), Bs + (BK * BN), innerRowA,
+            innerColA, innerRowB, innerColB);
+      }
+      __syncthreads();
+
+      <span class="hljs-comment">// process current (B0)</span>
+      db::<span class="hljs-built_in">processFromSmem</span>&lt;BM, BN, BK, WM, WN, WMITER, WNITER, WSUBM, WSUBN, TM,
+                          TN&gt;(regM, regN, threadResults, As, Bs, warpRow,
+                              warpCol, threadRowInWarp, threadColInWarp);
+      __syncthreads();
+
+      <span class="hljs-comment">// process current+1 (B1)</span>
+      <span class="hljs-keyword">if</span> (bkIdx + BK &lt; K) {
+        db::<span class="hljs-built_in">processFromSmem</span>&lt;BM, BN, BK, WM, WN, WMITER, WNITER, WSUBM, WSUBN,
+                            TM, TN&gt;(regM, regN, threadResults, As + (BM * BK),
+                                    Bs + (BK * BN), warpRow, warpCol,
+                                    threadRowInWarp, threadColInWarp);
+      }
+    }
+
+    A += <span class="hljs-number">2</span> * BK;     <span class="hljs-comment">// move BK columns to right</span>
+    B += <span class="hljs-number">2</span> * BK * N; <span class="hljs-comment">// move BK rows down</span>
+    __syncthreads();
+  }
+
+  <span class="hljs-comment">// write out the results</span>
+  <span class="hljs-keyword">for</span> (uint wSubRowIdx = <span class="hljs-number">0</span>; wSubRowIdx &lt; WMITER; ++wSubRowIdx) {
+    <span class="hljs-keyword">for</span> (uint wSubColIdx = <span class="hljs-number">0</span>; wSubColIdx &lt; WNITER; ++wSubColIdx) {
+      <span class="hljs-comment">// move C pointer to current warp subtile</span>
+      <span class="hljs-type">float</span> *C_interim = C + (wSubRowIdx * WSUBM) * N + wSubColIdx * WSUBN;
+      <span class="hljs-keyword">for</span> (uint resIdxM = <span class="hljs-number">0</span>; resIdxM &lt; TM; resIdxM += <span class="hljs-number">1</span>) {
+        <span class="hljs-keyword">for</span> (uint resIdxN = <span class="hljs-number">0</span>; resIdxN &lt; TN; resIdxN += <span class="hljs-number">4</span>) {
+          <span class="hljs-comment">// load C vector into registers</span>
+          float4 tmp = <span class="hljs-keyword">reinterpret_cast</span>&lt;float4 *&gt;(
+              &amp;C_interim[(threadRowInWarp * TM + resIdxM) * N +
+                         threadColInWarp * TN + resIdxN])[<span class="hljs-number">0</span>];
+          <span class="hljs-comment">// perform GEMM update in reg</span>
+          <span class="hljs-type">const</span> <span class="hljs-type">int</span> i = (wSubRowIdx * TM + resIdxM) * (WNITER * TN) +
+                        wSubColIdx * TN + resIdxN;
+          tmp.x = alpha * threadResults[i + <span class="hljs-number">0</span>] + beta * tmp.x;
+          tmp.y = alpha * threadResults[i + <span class="hljs-number">1</span>] + beta * tmp.y;
+          tmp.z = alpha * threadResults[i + <span class="hljs-number">2</span>] + beta * tmp.z;
+          tmp.w = alpha * threadResults[i + <span class="hljs-number">3</span>] + beta * tmp.w;
+          <span class="hljs-comment">// write back</span>
+          <span class="hljs-keyword">reinterpret_cast</span>&lt;float4 *&gt;(
+              &amp;C_interim[(threadRowInWarp * TM + resIdxM) * N +
+                         threadColInWarp * TN + resIdxN])[<span class="hljs-number">0</span>] = tmp;
+        }
+      }
+    }
+  }
+}
+</code></pre>
+<h3 id="23-srcrunnercu-中的两组实战配置a6000-vs-a100">2.3 <code>src/runner.cu</code> 中的两组实战配置（A6000 vs A100）</h3>
+<p>在 <code>src/runner.cu</code>（第 392–451 行）中，作者为 A6000（启用）与 A100（注释保留）分别记录了不同的模板参数：</p>
+<div class="table-wrap"><table>
+<thead>
+<tr>
+<th style="text-align:left">几何与资源维度</th>
+<th style="text-align:left">RTX A6000（GA102，启用配置）</th>
+<th style="text-align:left">NVIDIA A100（GA100，注释配置）</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td style="text-align:left"><code>NUM_THREADS</code> / <code>NUM_WARPS</code></td>
+<td style="text-align:left"><code>256</code> 线程 / <strong>8 Warps</strong></td>
+<td style="text-align:left"><code>256</code> 线程 / <strong>8 Warps</strong></td>
+</tr>
+<tr>
+<td style="text-align:left">Block Tile（<code>BM × BN × BK</code>）</td>
+<td style="text-align:left"><code>128 × 256 × 16</code></td>
+<td style="text-align:left"><code>64 × 128 × 16</code></td>
+</tr>
+<tr>
+<td style="text-align:left">Warp Tile（<code>WM × WN</code>）</td>
+<td style="text-align:left"><code>128 × 32</code></td>
+<td style="text-align:left"><code>32 × 32</code></td>
+</tr>
+<tr>
+<td style="text-align:left">Block 内 Warp 网格 <code>(BM/WM) × (BN/WN)</code></td>
+<td style="text-align:left"><strong><code>1 × 8</code></strong>（横向排开 8 个 Warp）</td>
+<td style="text-align:left"><strong><code>2 × 4</code></strong>（2 行 × 4 列）</td>
+</tr>
+<tr>
+<td style="text-align:left">Subtile 迭代数 <code>WMITER × WNITER</code></td>
+<td style="text-align:left"><strong><code>2 × 1</code></strong>（<code>WMITER = 2, WNITER = 1</code>）</td>
+<td style="text-align:left"><strong><code>1 × 2</code></strong>（<code>WMITER = 1, WNITER = 2</code>）</td>
+</tr>
+<tr>
+<td style="text-align:left">Warp Subtile（<code>WSUBM × WSUBN</code>）</td>
+<td style="text-align:left"><code>64 × 32</code></td>
+<td style="text-align:left"><code>32 × 16</code></td>
+</tr>
+<tr>
+<td style="text-align:left">Thread Tile（<code>TM × TN</code>）</td>
+<td style="text-align:left"><code>8 × 8</code></td>
+<td style="text-align:left"><code>4 × 4</code></td>
+</tr>
+<tr>
+<td style="text-align:left">Subtile 内 32 线程排布 <code>(WSUBM/TM) × (WSUBN/TN)</code></td>
+<td style="text-align:left"><strong><code>8 × 4</code></strong>（8 行 × 4 列）</td>
+<td style="text-align:left"><strong><code>8 × 4</code></strong>（8 行 × 4 列）</td>
+</tr>
+<tr>
+<td style="text-align:left">单线程结果寄存器 <code>threadResults</code></td>
+<td style="text-align:left">$2 \times 8 \times 1 \times 8 = \mathbf{128}$ floats</td>
+<td style="text-align:left">$1 \times 4 \times 2 \times 4 = \mathbf{32}$ floats</td>
+</tr>
+<tr>
+<td style="text-align:left">操作数寄存器 <code>regM + regN</code></td>
+<td style="text-align:left">$16 + 8 = \mathbf{24}$ floats</td>
+<td style="text-align:left">$4 + 8 = \mathbf{12}$ floats</td>
+</tr>
+<tr>
+<td style="text-align:left">单槽位 SMEM（<code>As + Bs</code>）</td>
+<td style="text-align:left">$(2048 + 4096) \times 4 = \mathbf{24\text{ KB}}$</td>
+<td style="text-align:left">$(1024 + 2048) \times 4 = \mathbf{12\text{ KB}}$</td>
+</tr>
+<tr>
+<td style="text-align:left">双缓冲静态 SMEM 总占用</td>
+<td style="text-align:left"><strong><code>48 KB</code></strong>（触及默认静态上限）</td>
+<td style="text-align:left"><strong><code>24 KB</code></strong></td>
+</tr>
+</tbody>
+</table></div>
+<h3 id="24-半块搬运索引与步长的完整推导">2.4 半块搬运索引与步长的完整推导</h3>
+<p>因为 <code>doubleBufferIdx</code> 每次只派出一半线程（$N_{\text{load}} = N_{\text{threads}} / 2 = 128$ 个线程）执行 <code>db::loadFromGmem</code>，搬运坐标必须基于“虚拟半块线程编号”重构：</p>
+<p>\[
+t_{\text{load}} = \text{threadIdx.x} \bmod \left(\frac{N_{\text{threads}}}{2}\right) \in [0, 127]
+\]</p>
+<p>每条搬运线程在单次循环迭代中加载一个 <code>float4</code>（4 个连续 <code>float</code>，16 字节）。代入 A6000 配置（<code>BM = 128, BN = 256, BK = 16, N_load = 128</code>）：</p>
+<ol>
+<li>
+<p><strong>搬运矩阵 $A$（尺寸 $B_M \times B_K = 128 \times 16$，每行 $B_K / 4 = 4$ 个 <code>float4</code>）</strong>：
+\[
+   \text{innerRowA} = \left\lfloor \frac{t_{\text{load}}}{B_K / 4} \right\rfloor = \left\lfloor \frac{t_{\text{load}}}{4} \right\rfloor \in [0, 31], \qquad \text{innerColA} = t_{\text{load}} \bmod 4 \in \{0, 1, 2, 3\}
+   \]
+128 条线程一轮覆盖的行跨度（<code>rowStrideA</code>）与总迭代次数 $I_A$ 为：
+\[
+   \text{rowStrideA} = \frac{N_{\text{load}} \cdot 4}{B_K} = \frac{128 \times 4}{16} = 32\text{ 行/轮}, \qquad I_A = \frac{B_M}{\text{rowStrideA}} = \frac{128}{32} = \mathbf{4}\text{ 轮}
+   \]
+总量校验：$128\text{ 线程} \times 4\text{ 轮} \times 4\text{ floats} = 2{,}048 = 128 \times 16$。</p>
+</li>
+<li>
+<p><strong>搬运矩阵 $B$（尺寸 $B_K \times B_N = 16 \times 256$，每行 $B_N / 4 = 64$ 个 <code>float4</code>）</strong>：
+\[
+   \text{innerRowB} = \left\lfloor \frac{t_{\text{load}}}{B_N / 4} \right\rfloor = \left\lfloor \frac{t_{\text{load}}}{64} \right\rfloor \in \{0, 1\}, \qquad \text{innerColB} = t_{\text{load}} \bmod 64 \in [0, 63]
+   \]
+行跨度（<code>rowStrideB</code>）与总迭代次数 $I_B$ 为：
+\[
+   \text{rowStrideB} = \frac{N_{\text{load}}}{B_N / 4} = \frac{128}{64} = 2\text{ 行/轮}, \qquad I_B = \frac{B_K}{\text{rowStrideB}} = \frac{16}{2} = \mathbf{8}\text{ 轮}
+   \]
+总量校验：$128\text{ 线程} \times 8\text{ 轮} \times 4\text{ floats} = 4{,}096 = 16 \times 256$。</p>
+</li>
+<li>
+<p><strong>单条搬运线程的指令负荷</strong>：每个分块需发射 $I_A + I_B = 4 + 8 = \mathbf{12}$ 条 <code>LDG.E.128</code>（搬运 $12 \times 16 = 192\text{ B}$），其中矩阵 $A$ 拆分为 $4 \times 4 = 16$ 条 <code>STS.32</code> 转置写入 <code>As</code>，矩阵 $B$ 直接发 $8$ 条 <code>STS.128</code> 写入 <code>Bs</code>。</p>
+</li>
+</ol>
+<div class="intuition-box">
+<div class="box-label">工程细节 · 为何奇数个分块不会引发 `__syncthreads()` 死锁？</div>
+<p>主循环步长为 <code>2 * BK</code>，若 $K / B_K$ 为奇数（例如 $K = 3\,B_K$），末轮迭代 <code>bkIdx = 2 * BK</code> 只有 <code>B0</code> 有效而 <code>B1</code> 越界。代码中把 <code>if (bkIdx + BK &lt; K)</code> 与 <code>if (bkIdx + 2 * BK &lt; K)</code> 严格放在<strong>无条件执行的三个 <code>__syncthreads()</code> 之间</strong>——于是无论 $K / B_K$ 是奇数还是偶数，Half 0 与 Half 1 的全部 256 个线程都会精准穿过相同次数的块级屏障，避免屏障失配死锁。</p>
+</div>
+<hr>
+<h2 id="3-算术强度验算先排除带宽受限假说">3. 算术强度验算：先排除“带宽受限”假说</h2>
+<p>在定位性能骤降之前，必须先用精确计算验证：Kernel 11 是不是因为分块形状变差而掉回了显存带宽受限区？</p>
+<div class="formula-card">
+<div class="box-label">两级算术强度推导 · Kernel 11（A6000 配置）vs Kernel 10</div>
+<p><strong>1. GMEM $\rightarrow$ SMEM 层级</strong></p>
+<p>对于单个 Block Tile（<code>BM = 128, BN = 256, BK = 16</code>）：</p>
+<p>\[
+\text{FLOPs}_{\text{tile}} = 2 \cdot B_M \cdot B_N \cdot B_K = 2 \times 128 \times 256 \times 16 = 1{,}048{,}576\text{ FLOPs} \quad (524{,}288\text{ FFMA})
+\]</p>
+<p>\[
+\text{Bytes}_{\text{GMEM,tile}} = (B_M B_K + B_K B_N) \times 4\text{ B} = (2{,}048 + 4{,}096) \times 4\text{ B} = 24{,}576\text{ B} = 24\text{ KB}
+\]</p>
+<p>约去 $B_K$ 后得到块级全局内存算术强度：</p>
+<p>\[
+\text{AI}_{\text{GMEM}}^{\text{K11}} = \frac{2\,B_M B_N B_K}{4(B_M B_K + B_K B_N)} = \frac{B_M B_N}{2(B_M + B_N)} = \frac{128 \times 256}{2 \times 384} = \frac{128}{3} \approx \mathbf{42.67\text{ FLOP/B}}
+\]</p>
+<p>对比 Kernel 10（<code>BM = BN = 128</code>）：$\text{AI}_{\text{GMEM}}^{\text{K10}} = \frac{128 \times 128}{2 \times 256} = \mathbf{32.00\text{ FLOP/B}}$。RTX A6000 的 GDDR6 显存带宽为 <code>768 GB/s</code>，相对 cuBLAS 实测算力（<code>23.25 TFLOP/s</code>）的硬件平衡点为 $23.25 / 0.768 \approx 30.3\text{ FLOP/B}$（相对理论 FP32 峰值 <code>30.9 TFLOP/s</code> 为 <code>40.2 FLOP/B</code>）。<strong>Kernel 11 的 GMEM 算术强度比 Kernel 10 还高出 33.3%，稳居算力受限区！</strong></p>
+<p><strong>2. SMEM $\rightarrow$ Register File 层级</strong></p>
+<p>在 <code>processFromSmem</code> 的每一步 <code>dotIdx</code> 中，每线程从 <code>As</code> 读入 $W_{\text{MITER}} T_M = 2 \times 8 = 16$ 个 <code>float</code>，从 <code>Bs</code> 读入 $W_{\text{NITER}} T_N = 1 \times 8 = 8$ 个 <code>float</code>，执行 $16 \times 8 = 128$ 次 FFMA（256 FLOPs）：</p>
+<p>\[
+\text{AI}_{\text{SMEM}}^{\text{K11}} = \frac{2\,(W_{\text{MITER}} T_M)(W_{\text{NITER}} T_N)}{4\,(W_{\text{MITER}} T_M + W_{\text{NITER}} T_N)} = \frac{2 \times 16 \times 8}{4 \times (16 + 8)} = \frac{256}{96} = \mathbf{2.67\text{ FLOP/B}}
+\]</p>
+<p>这与 Kernel 10（$W_{\text{MITER}} T_M = 8,\; W_{\text{NITER}} T_N = 16$）的 <strong>2.67 FLOP/B 完全一致</strong>。</p>
+</div>
+<p><strong>关键推论</strong>：Kernel 11 在 GMEM 算术强度上占优、在 SMEM 算术强度上持平，因此性能暴跌 <strong>20.7%</strong> 与算术强度无关，根源必然藏在<strong>执行流水线排程、SM 占用率与指令微架构停顿</strong>之中。</p>
+<div class="interactive-widget" data-widget="sgemm-tiling-ai"></div>
+<blockquote>
+<p><strong>动手实验提示</strong>：将上方计算器调至 <code>BM=BN=128</code>、<code>BK=16</code>、<code>TM=TN=8</code>，先记录单缓冲 SMEM（<code>16.0 KB</code>）与单线程寄存器估算值（<code>96</code>）。随后对照 Kernel 11 的实际扩张：当 <code>BN</code> 扩至 <code>256</code> 且槽位翻倍为双缓冲时，静态 SMEM 从 <code>16 KB</code> 跃升至 <strong><code>48 KB</code></strong>（直接触顶）；而 <code>WMITER=2</code> 将单线程累加器从 $8\times 8 = 64$ 翻倍至 <strong>128 个寄存器</strong>，把整块寄存器开销推过 GA102 的 1 Block/SM 悬崖。</p>
+</blockquote>
+<hr>
+<h2 id="4-负优化主因一三阶段错相屏障墙与半块调度器饥饿">4. 负优化主因一：三阶段错相屏障墙与半块调度器饥饿</h2>
+<p>为什么 Kernel 11 不能像 Hopper Warp Specialization 那样让 Half 0 只负责加载、Half 1 只负责计算？原因很简单：<strong>全部 8 个 Warp 各自负责输出矩阵 $C$ 中互不重叠的 <code>128 × 32</code> 区域</strong>（Half 0 覆盖列 <code>[0, 128)</code>，Half 1 覆盖列 <code>[128, 256)</code>）。两个半块都必须对每一个 $K$ 维分块调用 <code>processFromSmem</code>，谁也不能只做搬运工。</p>
+<p>为此，Kernel 11 构造了一个步长为 <code>2 * BK</code>、包含 3 道 <code>__syncthreads()</code> 的错相周期：</p>
 <pre><code class="hljs language-text">Prologue:
   Half 0 (W0..3): [Load B0 (tile 0)]  ──▶ sync
   Half 1 (W4..7): [      IDLE      ]  ──▶ sync
 
 Main Loop (每次迭代步进 2*BK，处理 B0 与 B1 两个分块):
   ┌─────────────── Phase 1 ──────────────┐   ┌────────── Phase 2 ──────────┐   ┌─────────────── Phase 3 ──────────────┐
-  │ Half 0: Compute B0 (4 Warps 计算)     │─▶│ Half 0: Compute B1 (4 Warps) │─▶│ Half 0: Load next B0 (随后干等!)      │─▶
-  │ Half 1: Load B1 (随后干等!)           │─▶│ Half 1: Compute B0 (4 Warps) │─▶│ Half 1: Compute B1 (4 Warps 计算)      │─▶
+  │ Half 0: Compute B0 (4 Warps 计算)     │─▶│ Half 0: Compute B1 (4 Warps) │─▶│ Half 0: Load next B0 (写完即干等!)   │─▶
+  │ Half 1: Load B1 (写完即干等!)         │─▶│ Half 1: Compute B0 (4 Warps) │─▶│ Half 1: Compute B1 (4 Warps 计算)    │─▶
   └──────────────────────────────────────┘   └─────────────────────────────┘   └──────────────────────────────────────┘
                  sync #1                                 sync #2                               sync #3
 </code></pre>
-<h3 id="2-致命瓶颈一三阶段屏障强行把2-块计算拉长成3-拍串行">2. 致命瓶颈一：三阶段屏障强行把“2 块计算”拉长成“3 拍串行”</h3>
-<p>请直接推导每 <code>2 * BK</code>（即 <strong>2 个分块</strong>）在 Kernel 11 中的关键路径耗时：</p>
+<h3 id="41-关键路径推导把2-块计算强行拉成3-拍串行">4.1 关键路径推导：把“2 块计算”强行拉成“3 拍串行”</h3>
+<p>设全块 8 个 Warp 同时满载计算完 1 个 <code>BK</code> 分块（各自算完自己那一半 <code>C</code>）所需时间为 $T_{\text{comp,all}}$；仅半块 4 个 Warp 计算自己那一半 <code>C</code> 所需时间为 $T_{\text{comp,half}}$；半块 4 个 Warp 从 GMEM 加载 1 个分块所需时间为 $T_{\text{load,half}}$。逐阶段累加每 <code>2 * BK</code>（2 个分块）的耗时：</p>
 <ul>
-<li><strong>Phase 1</strong>：Half 0 用 4 个 Warp 计算 <code>B0</code>（耗时 $T_{\text{comp,half}}$），Half 1 用 4 个 Warp 加载 <code>B1</code>（耗时 $T_{\text{load,half}}$）。受 <code>sync #1</code> 制约，Phase 1 耗时为 $\max(T_{\text{comp,half}}, T_{\text{load,half}})$。</li>
-<li><strong>Phase 2</strong>：Half 0 算 <code>B1</code>、Half 1 算 <code>B0</code>，全块 8 个 Warp 同时满载计算，耗时为 $T_{\text{comp,all}}$。</li>
-<li><strong>Phase 3</strong>：Half 0 加载下一轮 <code>B0</code>，Half 1 用 4 个 Warp 计算 <code>B1</code>。受 <code>sync #3</code> 制约，Phase 3 耗时为 $\max(T_{\text{comp,half}}, T_{\text{load,half}})$。</li>
+<li><strong>Phase 1</strong>：Half 0 计算 <code>B0</code>（$T_{\text{comp,half}}$），Half 1 加载 <code>B1</code>（$T_{\text{load,half}}$），受 <code>sync #1</code> 截断，耗时 $\max(T_{\text{comp,half}}, T_{\text{load,half}})$。</li>
+<li><strong>Phase 2</strong>：Half 0 计算 <code>B1</code>、Half 1 计算 <code>B0</code>，全块 8 个 Warp 并发满载，耗时 $T_{\text{comp,all}}$。</li>
+<li><strong>Phase 3</strong>：Half 0 加载下轮 <code>B0</code>（$T_{\text{load,half}}$），Half 1 计算 <code>B1</code>（$T_{\text{comp,half}}$），受 <code>sync #3</code> 截断，耗时 $\max(T_{\text{comp,half}}, T_{\text{load,half}})$。</li>
 </ul>
-<p>因此，Kernel 11 处理 2 个分块的总耗时为：</p>
+<div class="formula-card">
+<div class="box-label">关键路径与有效吞吐折损公式</div>
+<p>Kernel 11 处理 2 个分块的总耗时为：</p>
 <p>\[
-T_{\text{K11}}(2\text{ tiles}) = T_{\text{comp,all}} + 2 \cdot \max(T_{\text{comp,half}}, T_{\text{load,half}}) + 3 T_{\text{sync}}
+T_{\text{K11}}(2\text{ tiles}) = T_{\text{comp,all}} + 2\cdot \max(T_{\text{comp,half}}, T_{\text{load,half}}) + 3\,T_{\text{sync}}
 \]</p>
-<p>在算力受限区（$T_{\text{comp,half}} \gg T_{\text{load,half}}$），即便假设加载时间归零，总耗时仍然满足：</p>
+<p>因为系统处于算力受限区（$T_{\text{comp,half}} \gg T_{\text{load,half}}$），即便假设 GMEM 加载时间为零，总耗时依然存在不可压缩的下界：</p>
 <p>\[
-T_{\text{K11}}(2\text{ tiles}) \ge T_{\text{comp,all}} + 2 T_{\text{comp,half}}
+T_{\text{K11}}(2\text{ tiles}) \ge T_{\text{comp,all}} + 2\,T_{\text{comp,half}} + 3\,T_{\text{sync}}
 \]</p>
-<p><strong>核心问题来了：$T_{\text{comp,half}}$ 等于 $\frac{1}{2} T_{\text{comp,all}}$ 吗？</strong></p>
-<p><strong>不等于！</strong> 在 RTX A6000（GA102）上，单个 SM 有 4 个独立分区（Sub-core / Warp Scheduler），每个分区每周期可发射 1 条 32-wide FP32 FFMA 指令，但 FFMA 指令流水线延迟为 <strong>4 个周期</strong>，而 SMEM <code>LDS</code> 延迟约为 <strong>20–30 个周期</strong>。</p>
+<p>定义半块计算的相对耗时系数 $\gamma = T_{\text{comp,half}} / T_{\text{comp,all}}$（理想线性缩放时 $\gamma = 0.5$，但调度器饥饿时 $\gamma \to 0.75\text{–}0.85$），则相对全块满载计算 2 个分块所需时间 $2\,T_{\text{comp,all}}$，Kernel 11 的有效计算效率上限为：</p>
+<p>\[
+\eta_{\text{eff}} = \frac{2\,T_{\text{comp,all}}}{T_{\text{comp,all}} + 2\gamma\,T_{\text{comp,all}}} = \frac{2}{1 + 2\gamma}
+\]</p>
+</div>
+<h3 id="42-为什么-ttextcomphalf-远大于-frac12-ttextcompall">4.2 为什么 $T_{\text{comp,half}}$ 远大于 $\frac{1}{2} T_{\text{comp,all}}$？</h3>
+<p>答案落在 RTX A6000（GA102）SM 的 <strong>4 个独立子核</strong>（Sub-core / Warp Scheduler）结构上：</p>
 <ul>
-<li>在 Kernel 11 的默认配置（<code>NUM_THREADS=256, BM=128, BN=256, BK=16, WM=128, WN=32, WMITER=2, WNITER=1, TM=8, TN=8</code>）下，由于寄存器和共享内存限制，<strong>每个 SM 只能驻留 1 个线程块（共 8 个 Warp，平均每个 Warp Scheduler 仅 2 个 Warp）</strong>。</li>
-<li>在 <strong>Phase 1 和 Phase 3</strong> 中，负责加载的那 4 个 Warp 一旦把 12 条 <code>LDG.E.128</code> 写完 SMEM，就立即撞上 <code>__syncthreads()</code> 进入休眠！此时整个 SM 上只有 <strong>4 个计算 Warp</strong>——也就是<strong>每个 Warp Scheduler 只剩下 1 个活跃 Warp</strong>！</li>
-<li>单 Warp 在单分区内无法通过 Warp 级切换（TLP）来掩盖 <code>LDS</code> 读延迟和寄存器数据依赖停顿，导致 4 个 Warp 算完自己那一半输出所需的时间 $T_{\text{comp,half}}$ <strong>远大于 $\frac{1}{2} T_{\text{comp,all}}$</strong>（逼近 $0.75\text{–}0.85 \cdot T_{\text{comp,all}}$）！</li>
-<li>代入上式：$T_{\text{K11}}(2\text{ tiles}) \approx (1 + 2 \times 0.8) T_{\text{comp,all}} = 2.6 \, T_{\text{comp,all}}$，相比全块满载所需的 $2.0 \, T_{\text{comp,all}}$，有效计算吞吐直接打折到 $2.0 / 2.6 \approx 77\%$——这与实测从 21,779.3 跌至 17,278.3 GFLOP/s（比率 <strong>79.3%</strong>）完美吻合！</li>
+<li>每个 Sub-core 每周期可发射 1 条 32-wide FP32 <code>FFMA</code> 指令，但 <code>FFMA</code> 流水线延迟为 <strong>4 个周期</strong>，而 SMEM <code>LDS</code> 延迟约为 <strong>20–30 个周期</strong>。</li>
+<li>如第 5 节推导所示，Kernel 11 被寄存器文件锁死在 <strong>每 SM 仅 1 个线程块（共 8 个 Warp，平均每个 Warp Scheduler 仅 2 个 Warp）</strong>。</li>
+<li>在 <strong>Phase 1 与 Phase 3</strong> 中，负责加载的 4 个 Warp 发射完 12 条 <code>LDG.E.128</code> 并写完 SMEM 后，立刻撞上 <code>__syncthreads()</code> 进入休眠；此时整个 SM 上只剩 <strong>4 个计算 Warp</strong>——即<strong>每个 Warp Scheduler 仅剩 1 个活跃 Warp</strong>！</li>
+<li>单调度器仅 1 个 Warp 时，线程级并行（TLP）彻底归零：每当该 Warp 遇到 <code>LDS</code> 读延迟（<code>Stall Short Scoreboard</code>）、寄存器 Bank 冲突或循环边界依赖时，Sub-core 没有任何备用 Warp 可切，FP32 发射槽被迫空转。</li>
+<li>这使得 4 个 Warp 完成半块计算的时间 $T_{\text{comp,half}}$ 并非 $0.5\,T_{\text{comp,all}}$，而是膨胀至 $\mathbf{\gamma \approx 0.75\text{–}0.85}$。代入上式：
+\[
+  \eta_{\text{eff}}(\gamma = 0.80) = \frac{2}{1 + 2 \times 0.80} = \frac{2}{2.6} \approx \mathbf{76.9\%}
+  \]
+这与实测比率 $17{,}278.3 / 21{,}779.3 = \mathbf{79.3\%}$ 高度吻合！</li>
 </ul>
-<h3 id="3-致命瓶颈二同一-kernel-内的寄存器并集膨胀">3. 致命瓶颈二：同一 Kernel 内的“寄存器并集膨胀”</h3>
-<p>在 <code>if (doubleBufferIdx == 0) { ... } else { ... }</code> 这种软件分支分工模式下，CUDA 编译器必须为线程块内的<strong>所有 256 个线程</strong>统一分配相同的寄存器数——即“加载路径所需寄存器”与“计算路径所需寄存器”的<strong>并集</strong>：</p>
-<ul>
-<li><code>threadResults[WMITER * TM * WNITER * TN]</code> = <code>float[2 * 8 * 1 * 8]</code> = <strong>128 个寄存器</strong></li>
-<li><code>regM[16]</code> + <code>regN[8]</code> = <strong>24 个寄存器</strong></li>
-<li><code>float4 tmp</code>、双分支的循环计数器、Gmem/Smem 偏移指针与谓词寄存器 $\approx$ <strong>25–40 个寄存器</strong></li>
-<li>合计单线程约 <strong>175–190 个寄存器</strong>！</li>
-</ul>
-<details class="problem-details"><summary>自测推导：计算 Kernel 11 在 RTX A6000 (GA102) 上的 Occupancy 上界与脚本剪枝缺陷</summary><div class="details-body"><p><strong>1. GA102 单 SM 硬件上限与 K11 资源核算</strong></p>
-<p>RTX A6000（GA102, <code>sm_86</code>）单个 SM 具备：</p>
-<ul>
-<li>32-bit 寄存器总量：$65{,}536$ 个（单线程上限 255 个）</li>
-<li>共享内存总量：$100\text{ KB}$（单线程块默认静态上限 $48\text{ KB}$）</li>
-<li>最大驻留线程数：$1{,}536$（48 个 Warp），最大驻留块数：16</li>
-</ul>
-<p>对于 K11 默认配置（<code>NUM_THREADS=256, BM=128, BN=256, BK=16, TM=8, TN=8, WMITER=2, WNITER=1</code>）：</p>
-<ul>
-<li><strong>SMEM 限制</strong>：
-\[\text{SMEM}_{\text{block}} = 2 \times (128 \times 16 + 16 \times 256) \times 4\text{ B} = 49{,}152\text{ B} = 48\text{ KB}\]
-SMEM 最多允许 $\lfloor 100 / 48 \rfloor = 2$ 个 Block/SM。</li>
-<li><strong>寄存器限制</strong>：
-按单线程 180 个寄存器估算，单块占用 $256 \times 180 = 46{,}080$ 个寄存器。
-寄存器文件最多允许：
-\[\left\lfloor \frac{65{,}536}{46{,}080} \right\rfloor = \mathbf{1}\text{ Block/SM}\]</li>
-<li><strong>结论</strong>：K11 被寄存器文件锁死在 <strong>1 Block/SM（8 Warps/SM，理论占用率 $8/48 = 16.7\%$）</strong>；而在 Phase 1 与 Phase 3 中，仅有 4 个 Warp 在计算，实际活跃计算占用率腰斩至 <strong>$4/48 = 8.3\%$（每 Scheduler 1 Warp）</strong>！</li>
-</ul>
-<p><strong>2. <code>scripts/kernel_11_autotuner.sh</code> 中隐藏的剪枝缺陷</strong></p>
-<p>对比 <code>scripts/kernel_11_autotuner.sh</code>（第 64–87 行）与 <code>src/runner.cu</code>（第 430–445 行）：</p>
-<ul>
-<li>在 K11 中，每次 <code>loadFromGmem</code> 仅由 <code>NUM_THREADS / 2</code> 个线程执行，因此 <code>runner.cu</code> 中的 <code>static_assert</code> 检查的是：<pre><code class="hljs language-cpp"><span class="hljs-keyword">static_assert</span>((K11_NUM_THREADS / <span class="hljs-number">2</span> * <span class="hljs-number">4</span>) % K11_BK == <span class="hljs-number">0</span>);
-<span class="hljs-keyword">static_assert</span>((K11_BM * K11_BK) % (<span class="hljs-number">4</span> * K11_NUM_THREADS / <span class="hljs-number">2</span>) == <span class="hljs-number">0</span>);
-</code></pre>
-</li>
-<li>但 <code>kernel_11_autotuner.sh</code> 沿用了 K10 的检查公式 <code>(NUM_THREADS * 4) % BK == 0</code> 与 <code>(BM * BK) % (4 * NUM_THREADS) == 0</code>（少了 <code>/ 2</code>），也没有过滤掉 <code>2 * (BM * BK + BK * BN) * 4 &gt; 49152</code> 的共享内存超限配置。因此自动调优过程中会有大量无效配置逃过脚本剪枝、在 <code>make</code> 阶段才触发编译报错，白白耗费搜索时间。</li>
-</ul>
+<hr>
+<h2 id="5-负优化主因二寄存器并集膨胀与-1-blocksm-锁死">5. 负优化主因二：寄存器并集膨胀与 1 Block/SM 锁死</h2>
+<p>在 CUDA 编译模型中，同一个线程块内的所有线程必须分配<strong>完全相同的寄存器数量</strong>。Kernel 11 用 <code>if (doubleBufferIdx == 0) { ... } else { ... }</code> 把加载与计算合并在同一个核函数体内，NVCC 必须为全部 256 个线程分配加载路径与计算路径寄存器需求的<strong>并集</strong>：</p>
+<div class="table-wrap"><table>
+<thead>
+<tr>
+<th style="text-align:left">寄存器分类</th>
+<th style="text-align:left">对应代码变量</th>
+<th style="text-align:center">单线程 32-bit 寄存器数</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td style="text-align:left">累加器阵列</td>
+<td style="text-align:left"><code>float threadResults[WMITER * TM * WNITER * TN]</code> = <code>float[128]</code></td>
+<td style="text-align:center"><strong>128</strong></td>
+</tr>
+<tr>
+<td style="text-align:left">SMEM 切片缓存</td>
+<td style="text-align:left"><code>float regM[16]</code> + <code>float regN[8]</code></td>
+<td style="text-align:center"><strong>24</strong></td>
+</tr>
+<tr>
+<td style="text-align:left">搬运暂存与地址状态</td>
+<td style="text-align:left"><code>float4 tmp</code>（4）、<code>A/B/As/Bs/C</code> 指针、半块行列索引、双分支循环计数器与谓词</td>
+<td style="text-align:center"><strong>25–40</strong></td>
+</tr>
+<tr>
+<td style="text-align:left"><strong>单线程合计</strong></td>
+<td style="text-align:left">向上按 Ampere 粒度对齐（每 Warp 256 寄存器 $\equiv$ 单线程 8 的倍数）</td>
+<td style="text-align:center"><strong>176–192（典型 184）</strong></td>
+</tr>
+</tbody>
+</table></div>
+<p>按 RTX A6000（GA102，<code>sm_86</code>）单 SM 硬件资源上限逐项核算驻留块数（Occupancy）：</p>
+<div class="table-wrap"><table>
+<thead>
+<tr>
+<th style="text-align:left">SM 硬件资源（GA102）</th>
+<th style="text-align:center">单 SM 上限</th>
+<th style="text-align:center">Kernel 11 单 Block 占用（A6000 配置）</th>
+<th style="text-align:center">最大允许 Blocks/SM</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td style="text-align:left">最大线程数 / Warp 数</td>
+<td style="text-align:center">1,536 线程（48 Warps）</td>
+<td style="text-align:center">256 线程（8 Warps）</td>
+<td style="text-align:center">$\lfloor 1536 / 256 \rfloor = 6$</td>
+</tr>
+<tr>
+<td style="text-align:left">静态共享内存（默认上限）</td>
+<td style="text-align:center">48 KB/Block（SM 总量 100 KB）</td>
+<td style="text-align:center">$2 \times (128\times 16 + 16\times 256) \times 4 = \mathbf{48\text{ KB}}$</td>
+<td style="text-align:center">$\lfloor 100 / 48 \rfloor = 2$</td>
+</tr>
+<tr>
+<td style="text-align:left"><strong>32-bit 寄存器文件</strong>（瓶颈）</td>
+<td style="text-align:center"><strong>65,536 个</strong>（单线程上限 255）</td>
+<td style="text-align:center">$256 \times 184 = \mathbf{47{,}104}$ 个（即使按 176 算也达 45,056）</td>
+<td style="text-align:center">$\lfloor 65536 / 47104 \rfloor = \mathbf{1}$</td>
+</tr>
+</tbody>
+</table></div>
+<div class="takeaway">
+<p><strong>双杀闭环</strong>：寄存器并集把 Kernel 11 锁死在 <strong>1 Block/SM（8 Warps/SM，理论占用率 $8/48 = 16.7\%$）</strong>；而 Kernel 10 虽然理论占用率同样是 <code>16.7%</code>，但 Kernel 10 是 <strong>2 Blocks/SM × 4 Warps/Block = 8 个全程活跃的计算 Warp</strong>，且两个 Block 彼此屏障独立——一个 Block 撞上 <code>__syncthreads()</code> 时，另一个 Block 仍可喂满 4 个 Warp Scheduler。Kernel 11 只有 <strong>1 个大块</strong>，一旦进入 Phase 1 / Phase 3，整个 SM 便陷入每调度器仅 1 Warp（有效计算占用率 $4/48 = \mathbf{8.3\%}$）的饥饿态，彻底丧失块间延迟掩盖能力。</p>
+</div>
+<details class="problem-details"><summary>对比推导：为什么 <code>runner.cu</code> 中 A100 的注释配置选用了小得多的 <code>BM=64, BN=128, TM=TN=4</code>？</summary><div class="details-body"><p>代入 <code>runner.cu</code> 第 395–403 行的 A100 配置（<code>NUM_THREADS=256, BM=64, BN=128, BK=16, WM=32, WN=32, WNITER=2, WMITER=1, TM=4, TN=4</code>）：</p>
+<ol>
+<li><strong>双缓冲 SMEM</strong>：
+\[
+   \text{SMEM}_{\text{A100}} = 2 \times (64 \times 16 + 16 \times 128) \times 4\text{ B} = 24{,}576\text{ B} = \mathbf{24\text{ KB}}
+   \]
+相比 A6000 的 48 KB 直接减半，GA100（单 SM 最高 164 KB SMEM）可轻松容纳多个块。</li>
+<li><strong>寄存器需求骤降</strong>：
+<code>threadResults</code> 仅 $1 \times 4 \times 2 \times 4 = 32$ 个，<code>regM + regN</code> 仅 $4 + 8 = 12$ 个，加上地址与分支寄存器，单线程约 <strong>72–88 个寄存器</strong>（对齐后按 88 计）：
+\[
+   256 \times 88 = 22{,}528\text{ regs/Block} \implies \left\lfloor \frac{65{,}536}{22{,}528} \right\rfloor = \mathbf{2\text{ Blocks/SM}}
+   \]
+（若编译优化至 $\le 80$ 寄存器/线程，甚至可达 <strong>3 Blocks/SM</strong>）。</li>
+<li><strong>代价权衡</strong>：A100 配置虽然恢复了多块驻留、缓解了调度器饥饿，但 SMEM 算术强度大幅滑坡至：
+\[
+   \text{AI}_{\text{SMEM}}^{\text{A100}} = \frac{2 \times 4 \times 8}{4 \times (4 + 8)} = \frac{64}{48} = \mathbf{1.33\text{ FLOP/B}}
+   \]
+仅为 A6000 配置（<code>2.67 FLOP/B</code>）的一半，受限于 <code>LDS</code> 发射带宽（MIO Throttle），这正暴露了 Kernel 11 在“高寄存器外积”与“多块驻留”之间进退两难的结构性矛盾。</li>
+</ol>
 </div></details>
 <hr>
-<div class="callout announce"><p><strong>破局方向（详见下一章 Part 12）</strong></p>
-<p>Kernel 11 证明了在缺乏动态寄存器重分配（<code>setmaxnreg</code>）的 Ampere GPU 上，靠分支把单个 Thread Block 劈成两半反而破坏发射并行度。要实现真正有效的软件流水，必须让 <strong>100% 的 Warp 同时参与计算</strong>，并交给硬件异步拷贝引擎 <strong><code>cp.async</code>（<code>LDGSTS</code>）</strong> 完成后台搬运——这正是 <strong><a href="../k12-double-buffering-async/">Part 12：Kernel 12 <code>cp.async</code> 与 CUTLASS / Tensor Core 演进 →</a></strong> 的主题。</p>
+<h2 id="6-次级微架构损耗shared-memory-32-bank-冲突与-epilogue-跨步写回">6. 次级微架构损耗：Shared Memory 32-Bank 冲突与 Epilogue 跨步写回</h2>
+<p>除了三阶段屏障与调度器饥饿这两个主导瓶颈外，逐行展开 Kernel 11（A6000 配置）的内存地址模 32 运算，还能发现三处直接放大 <code>LDS</code> / <code>STS</code> 延迟的次级损耗。</p>
+<h3 id="61-loadfromgmem-阶段写入-as-触发-4-way-bank-conflict">6.1 <code>loadFromGmem</code> 阶段：写入 <code>As</code> 触发 4-way Bank Conflict</h3>
+<p>在 <code>db::loadFromGmem</code> 第 24–27 行中，矩阵 $A$ 在写入 <code>As</code> 时实时转置：</p>
+<pre><code class="hljs language-cpp">As[(innerColA * <span class="hljs-number">4</span> + c) * BM + innerRowA + offset] = tmp.{x, y, z, w}; <span class="hljs-comment">// c = 0, 1, 2, 3</span>
+</code></pre>
+<p>考察任意一个搬运 Warp（32 条连续 <code>t_load = 32w + lane</code>，其中 <code>lane ∈ [0, 31]</code>）：</p>
+<ul>
+<li><code>innerRowA = 8w + floor(lane / 4)</code>（每 4 个相邻 Lane 共享同一个行号）</li>
+<li><code>innerColA = lane % 4 ∈ {0, 1, 2, 3}</code></li>
+</ul>
+<p>代入 <code>BM = 128</code> 并对 32 个 SMEM Bank 取模（因 $128 \equiv 0 \pmod{32}$）：</p>
+<p>\[
+\text{Bank}_{As,\text{write}}(\text{lane}, c) = \Big(\underbrace{\big((\text{lane} \bmod 4)\cdot 4 + c\big)\cdot 128}_{\equiv\, 0 \pmod{32}} + 8w + \left\lfloor\frac{\text{lane}}{4}\right\rfloor + \text{offset}\Big) \bmod 32 = \Big(8w + \left\lfloor\frac{\text{lane}}{4}\right\rfloor + \text{offset}\Big) \bmod 32
+\]</p>
+<p>结果显而易见：对于同一个 <code>innerRowA</code> 的 4 个线程（例如 <code>lane = 0, 1, 2, 3</code>），它们写入的 4 个目标地址分别为 <code>As[0]</code>、<code>As[512]</code>、<code>As[1024]</code>、<code>As[1536]</code>——<strong>地址完全不同，却 100% 落在同一个 Bank 0</strong>！共享内存写入不存在广播合并，因此每次标量 <code>STS.32</code> 都必然产生 <strong>4-way Bank Conflict</strong>。</p>
+<p>相比之下，矩阵 $B$ 的 <code>STS.128</code>（<code>Bs[(innerRowB + offset) * 256 + innerColB * 4]</code>）沿列连续分布，同 Warp 内 <code>innerColB</code> 连续递增，每 8 条 Lane 精准覆盖 32 个连续 <code>float</code>（Bank <code>0..31</code> 一一对应），达到 <strong>0-way 无冲突</strong>。</p>
+<h3 id="62-processfromsmem-阶段读取-as-存在-2-way-bank-conflict">6.2 <code>processFromSmem</code> 阶段：读取 <code>As</code> 存在 2-way Bank Conflict</h3>
+<p>在 <code>db::processFromSmem</code>（第 47–60 行）中，A6000 配置的 Warp 内线程排布为 <code>8 × 4</code>（<code>threadRowInWarp = lane / 4 ∈ {0..7}</code>，<code>threadColInWarp = lane % 4 ∈ {0..3}</code>，<code>TM = 8, TN = 8</code>）：</p>
+<ol>
+<li>
+<p><strong>读取 <code>As</code>（2-way 冲突 + 4-way 广播）</strong>：
+\[
+   \text{idx}_{As}(\text{lane}, i) = \text{dotIdx}\cdot 128 + \text{wSubRowIdx}\cdot 64 + \text{threadRowInWarp}\cdot 8 + i
+   \]
+同一 <code>threadRowInWarp</code> 的 4 个 <code>threadColInWarp</code> 线程读完全相同的地址，触发 <strong>4-way 广播</strong>。但 8 个不同 <code>threadRowInWarp ∈ {0..7}</code> 的地址偏移为 <code>{0, 8, 16, 24, 32, 40, 48, 56} + i</code>：
+\[
+   \text{Bank}(\text{row} = r) \equiv (8r + i) \bmod 32 \equiv (8(r + 4) + i) \bmod 32 = \text{Bank}(\text{row} = r + 4)
+   \]
+因此 <code>(row 0, row 4)</code>、<code>(row 1, row 5)</code>、<code>(row 2, row 6)</code>、<code>(row 3, row 7)</code> 四对不同地址两两碰撞到相同 Bank，形成 <strong>2-way Bank Conflict</strong>（即使编译器将 <code>i = 0..3</code> 合并为 <code>LDS.128</code>，行 0 与行 4 仍共同争抢 Bank <code>0..3</code>，冲突路数依旧为 2-way）。</p>
+</li>
+<li>
+<p><strong>读取 <code>Bs</code>（0-way 无冲突 + 8-way 广播）</strong>：
+\[
+   \text{idx}_{Bs}(\text{lane}, i) = \text{dotIdx}\cdot 256 + \text{warpCol}\cdot 32 + \text{threadColInWarp}\cdot 8 + i
+   \]
+<code>threadColInWarp</code> 仅取 <code>{0, 1, 2, 3}</code> 四个值，对应偏移 <code>{0, 8, 16, 24} + i</code> 严格落在互不重叠的 Bank 区间（<code>{0..3}, {8..11}, {16..19}, {24..27}</code>），且每个值由 8 个行线程共享，触发 <strong>8-way 广播 + 0-way Bank Conflict</strong>。</p>
+</li>
+</ol>
+<h3 id="63-写回阶段epiloguetn-8-造成的-16-字节跨步间隙">6.3 写回阶段（Epilogue）：<code>TN = 8</code> 造成的 16 字节跨步间隙</h3>
+<p>对比 <a href="../k10-warptiling/">Kernel 10</a>（<code>TN = 4, WNITER = 4</code>）与 Kernel 11（<code>TN = 8, WNITER = 1</code>）的 <code>C</code> 写回循环（第 200–216 行）：</p>
+<ul>
+<li>Kernel 10 中，同行的 4 个列线程（<code>threadColInWarp = 0, 1, 2, 3</code>）单条 <code>STG.E.128</code> 写入列偏移 <code>0, 4, 8, 12</code>（连续 64 字节，2 个 L2 Sector 满载无间隙）。</li>
+<li>Kernel 11 中，<code>threadColInWarp * 8 + resIdxN</code> 使得 <code>resIdxN = 0</code> 轮次写入偏移 <code>0, 8, 16, 24</code>，相邻线程之间出现 <strong>16 字节（4 个 <code>float</code>）的空洞</strong>，直到 <code>resIdxN = 4</code> 才补写空洞，增加了单条写指令触及的 L2 Sector 数量。</li>
+</ul>
+<div class="table-wrap"><table>
+<thead>
+<tr>
+<th style="text-align:left">访存操作（A6000 默认配置）</th>
+<th style="text-align:center">指令类型</th>
+<th style="text-align:left">Bank 冲突 / 合并特征</th>
+<th style="text-align:left">根因说明</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td style="text-align:left"><code>loadFromGmem</code> 写 <code>As</code></td>
+<td style="text-align:center"><code>STS.32</code> × 4/轮</td>
+<td style="text-align:left"><strong>4-way Bank Conflict</strong></td>
+<td style="text-align:left"><code>BM = 128 ≡ 0 (mod 32)</code>，同行的 4 列线程落入同一 Bank</td>
+</tr>
+<tr>
+<td style="text-align:left"><code>loadFromGmem</code> 写 <code>Bs</code></td>
+<td style="text-align:center"><code>STS.128</code> × 1/轮</td>
+<td style="text-align:left"><strong>0-way（无冲突）</strong></td>
+<td style="text-align:left">32 线程连续写 128 个 <code>float</code>，完整平铺 32 Bank</td>
+</tr>
+<tr>
+<td style="text-align:left"><code>processFromSmem</code> 读 <code>As</code></td>
+<td style="text-align:center"><code>LDS.128</code> / <code>LDS.32</code></td>
+<td style="text-align:left"><strong>2-way Conflict</strong> + 4-way 广播</td>
+<td style="text-align:left"><code>TM = 8</code> 跨度令行 <code>r</code> 与行 <code>r+4</code> 相差 32 floats</td>
+</tr>
+<tr>
+<td style="text-align:left"><code>processFromSmem</code> 读 <code>Bs</code></td>
+<td style="text-align:center"><code>LDS.128</code> / <code>LDS.32</code></td>
+<td style="text-align:left"><strong>0-way（无冲突）</strong> + 8-way 广播</td>
+<td style="text-align:left">仅 4 个列偏移 <code>{0, 8, 16, 24}</code>，互不碰撞</td>
+</tr>
+<tr>
+<td style="text-align:left">Epilogue 写回 <code>C</code></td>
+<td style="text-align:center"><code>STG.E.128</code> × 2/行</td>
+<td style="text-align:left"><strong>16B 跨步间隙</strong></td>
+<td style="text-align:left"><code>TN = 8</code> 导致同行相邻线程 <code>float4</code> 间空出 4 个 <code>float</code></td>
+</tr>
+</tbody>
+</table></div>
+<div class="interactive-widget" data-widget="sgemm-bank-sim"></div>
+<blockquote>
+<p><strong>动手实验提示</strong>：将上方模拟器设为 <code>Stride = 128</code>、<code>Extra-Col Padding = 0</code>，观察所有 32 个跨步访问塌缩至同一 Bank 的冲突本质（正如 K11 按 <code>BM = 128</code> 转置写 <code>As</code> 时同组线程碰撞）。尝试把 <code>Padding</code> 分别调到 <code>+1</code> 与 <code>+4</code>：你会直观看到 <code>+1</code> 虽能把冲突降至 <code>1-way</code>，却立刻破坏 <code>4-float (16B)</code> 向量化对齐（即 <a href="../k8-bank-extra-col/">Kernel 8</a> 踩过的坑）；而 <code>+4</code> 虽保持对齐却只能缓解而无法根治冲突——这也是工业界转向 <strong>XOR Swizzle</strong> 的根本动因。</p>
+</blockquote>
+<hr>
+<h2 id="7-自动调优脚本-kernel11autotunersh-审计与剪枝偏差">7. 自动调优脚本 <code>kernel_11_autotuner.sh</code> 审计与剪枝偏差</h2>
+<p>上游仓库在 <code>scripts/kernel_11_autotuner.sh</code> 中为 Kernel 11 编写了 9 维穷举搜索脚本，总参数空间规模为：</p>
+<p>\[
+|\mathcal{S}| = \underbrace{4}_{B_K} \times \underbrace{3}_{B_M} \times \underbrace{3}_{B_N} \times \underbrace{4}_{W_M} \times \underbrace{4}_{W_N} \times \underbrace{4}_{W_{\text{NITER}}} \times \underbrace{4}_{T_M} \times \underbrace{4}_{T_N} \times \underbrace{2}_{N_{\text{threads}}} = \mathbf{73{,}728}\text{ 种配置}
+\]</p>
+<p>其中候选集合为：<code>BK ∈ {8,16,32,64}</code>、<code>BM, BN ∈ {64,128,256}</code>、<code>WM, WN ∈ {32,64,128,256}</code>、<code>WNITER ∈ {1,2,4,8}</code>、<code>TM, TN ∈ {4,8,16,32}</code>、<code>NUM_THREADS ∈ {128,256}</code>。脚本通过 <code>sed</code> 原地修改 <code>src/runner.cu</code> 中的 <code>K11_*</code> 常量，调用 <code>make</code> 重编译后使用 <code>timeout -v 8 ./sgemm 11</code> 限流运行。</p>
+<p>将 <code>scripts/kernel_11_autotuner.sh</code>（第 64–87 行）与 <code>src/runner.cu</code>（第 430–445 行）逐条对齐，可发现两处隐蔽的剪枝缺陷：</p>
+<div class="table-wrap"><table>
+<thead>
+<tr>
+<th style="text-align:left">校验项</th>
+<th style="text-align:left"><code>src/runner.cu</code> 实际 <code>static_assert</code></th>
+<th style="text-align:left"><code>kernel_11_autotuner.sh</code> 脚本写法</th>
+<th style="text-align:left">实际工程后果</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td style="text-align:left">半块行宽整除</td>
+<td style="text-align:left"><code>(NUM_THREADS / 2 * 4) % BK == 0</code><br><code>(NUM_THREADS / 2 * 4) % BN == 0</code></td>
+<td style="text-align:left"><code>(NUM_THREADS * 4) % BK == 0</code><br><code>(NUM_THREADS * 4) % BN == 0</code></td>
+<td style="text-align:left">漏写 <code>/ 2</code>（本网格内因 <code>64*4=256</code> 恰被最大 <code>BN=256</code> 整除而侥幸未触发，但扩展 <code>BN=512</code> 即失效）</td>
+</tr>
+<tr>
+<td style="text-align:left"><strong>总元素数整除</strong></td>
+<td style="text-align:left"><strong><code>(BM * BK) % (4 * NUM_THREADS / 2) == 0</code></strong><br><strong><code>(BN * BK) % (4 * NUM_THREADS / 2) == 0</code></strong></td>
+<td style="text-align:left"><strong><code>(BM * BK) % (4 * NUM_THREADS) == 0</code></strong><br><strong><code>(BN * BK) % (4 * NUM_THREADS) == 0</code></strong></td>
+<td style="text-align:left"><strong>反向过度剪枝（False Rejection）！</strong> 条件严了 2 倍，导致合法单轮加载配置被错误跳过</td>
+</tr>
+<tr>
+<td style="text-align:left"><strong>静态 SMEM 上限</strong></td>
+<td style="text-align:left">受 <code>sm_86</code> 默认 48 KB 限制：<br><code>2 * (BM * BK + BK * BN) * 4 &lt;= 49152</code></td>
+<td style="text-align:left"><strong>完全缺失</strong></td>
+<td style="text-align:left">大量 64–256 KB 超限配置逃过剪枝，在 <code>make</code> / <code>ptxas</code> 阶段白白编译报错</td>
+</tr>
+</tbody>
+</table></div>
+<details class="problem-details"><summary>工程自测：举出具体反例验证上述两类剪枝缺陷，并写出修正后的剪枝条件</summary><div class="details-body"><p><strong>1. 过度剪枝反例（合法配置被误杀）</strong></p>
+<p>取 <code>NUM_THREADS = 256, BM = 64, BN = 128, BK = 8</code>：</p>
+<ul>
+<li>实际参与加载的线程数为 $256 / 2 = 128$，每轮每线程读 4 个 <code>float</code>，一轮恰好搬运 $128 \times 4 = 512$ 个 <code>float</code>。</li>
+<li>矩阵 $A$ 分块总元素 $B_M \cdot B_K = 64 \times 8 = 512$，正好 <strong>1 轮完整加载</strong>，<code>runner.cu</code> 中 <code>512 % (4 * 128) == 0</code> 完全合法！</li>
+<li>但 <code>kernel_11_autotuner.sh</code> 第 80 行判断 <code>512 % (4 * 256) == 512 % 1024 != 0</code>，直接将该配置丢弃。同理，<code>BK = 8</code> 且 <code>BM = 64</code> 或 <code>BN = 64</code> 的全部 <code>256</code> 线程合法配置均被误杀。</li>
+</ul>
+<p><strong>2. 漏检超限反例（浪费重编译时间）</strong></p>
+<p>取 <code>BM = 128, BN = 256, BK = 32</code>：</p>
+<ul>
+<li>双缓冲共享内存需求为 $2 \times (128\times 32 + 32\times 256) \times 4\text{ B} = 98{,}304\text{ B} = \mathbf{96\text{ KB}} > 48\text{ KB}$。</li>
+<li>脚本未加 SMEM 上限检查，仍会改写 <code>runner.cu</code> 并触发完整 <code>make</code>，直至 <code>ptxas</code> 报 static shared memory overflow 才中断。</li>
+</ul>
+<p><strong>3. 修正后的脚本剪枝条件</strong></p>
+<pre><code class="hljs language-bash">HALF_THREADS=$(( NUM_THREADS / <span class="hljs-number">2</span> ))
+<span class="hljs-keyword">if</span> ! (( (HALF_THREADS * <span class="hljs-number">4</span>) % BK == <span class="hljs-number">0</span> &amp;&amp; (HALF_THREADS * <span class="hljs-number">4</span>) % BN == <span class="hljs-number">0</span> )); <span class="hljs-keyword">then</span> <span class="hljs-built_in">continue</span>; <span class="hljs-keyword">fi</span>
+<span class="hljs-keyword">if</span> ! (( (BM * BK) % (<span class="hljs-number">4</span> * HALF_THREADS) == <span class="hljs-number">0</span> &amp;&amp; (BN * BK) % (<span class="hljs-number">4</span> * HALF_THREADS) == <span class="hljs-number">0</span> )); <span class="hljs-keyword">then</span> <span class="hljs-built_in">continue</span>; <span class="hljs-keyword">fi</span>
+<span class="hljs-keyword">if</span> (( <span class="hljs-number">2</span> * (BM * BK + BK * BN) * <span class="hljs-number">4</span> &gt; <span class="hljs-number">49152</span> )); <span class="hljs-keyword">then</span> <span class="hljs-built_in">continue</span>; <span class="hljs-keyword">fi</span>
+</code></pre>
+</div></details>
+<hr>
+<h2 id="8-本章总结与演进路线">8. 本章总结与演进路线</h2>
+<div class="takeaway">
+<p><strong>Kernel 11 负优化（21,779.3 $\rightarrow$ 17,278.3 GFLOP/s）揭示的三条 GPU 流水线铁律</strong>：</p>
+<ol>
+<li><strong>绝不能在无动态寄存器重分配（<code>setmaxnreg</code>）的架构上把计算块劈成两半</strong>：当所有 Warp 都需要计算输出块时，半块交替加载会把 2 块计算拉长成 3 阶段串行屏障，并使 50% 的 Warp Scheduler 在 2/3 的阶段内陷入单 Warp 饥饿。</li>
+<li><strong>软件双缓冲必须算清“SMEM 翻倍 + 寄存器并集”的 Occupancy 账</strong>：单 SM 仅剩 1 个线程块时，块内同步期间没有任何其他常驻 Block 可以兜底填充流水线。</li>
+<li><strong>真正的双缓冲需要硬件异步拷贝引擎接管搬运</strong>：只有让 <strong>100% 的 Warp 全程参与计算</strong>，并由硬件绕过寄存器直接完成 GMEM $\rightarrow$ SMEM 拷贝（Ampere <code>cp.async</code> / Hopper <code>TMA</code>），才能在零寄存器中转、零半块闲置的前提下隐藏全局内存延迟。</li>
+</ol>
+</div>
+<div class="next-section">
+<p>看清了半块软件双缓冲的三重病灶后，下一章 <strong><a href="../k12-double-buffering-async/">Part 12：Kernel 12 <code>cp.async</code> 异步双缓冲与 CUTLASS / Tensor Core 演进 →</a></strong> 将拆解作者如何启用 Ampere <code>cuda::memcpy_async</code> 与双 <code>mbarrier</code> 实现全块协同流水线，剖析其残留的三处短板，并完整衔接 CUTLASS 多级流水、XOR Swizzle、Hopper TMA + WGMMA 与 Blackwell TMEM 的工业级演进闭环。</p>
 </div>
 </article>
       
@@ -179,7 +802,7 @@ SMEM 最多允许 $\lfloor 100 / 48 \rfloor = 2$ 个 Block/SM。</li>
         <a class="pager-card next" href="../k12-double-buffering-async/"><span class="pager-dir">下一章 (Part 12) →</span><span class="pager-title">K12：cp.async 与现代前沿</span></a>
       </nav>
     </main>
-    <aside class="toc-sidebar" aria-label="本页目录"><div class="toc-title">本页目录</div><ul class="toc-list"><li class="toc-h2"><a href="#为什么需要双缓冲单缓冲主循环的硬件停顿模型">为什么需要双缓冲？单缓冲主循环的硬件停顿模型</a></li><li class="toc-h2"><a href="#kernel-11-深潜半块错相分工为何反而暴跌-207">Kernel 11 深潜：半块错相分工为何反而暴跌 20.7%？</a></li><li class="toc-h3"><a href="#1-kernel-11-的三阶段错相执行时间线">1. Kernel 11 的三阶段错相执行时间线</a></li><li class="toc-h3"><a href="#2-致命瓶颈一三阶段屏障强行把2-块计算拉长成3-拍串行">2. 致命瓶颈一：三阶段屏障强行把“2 块计算”拉长成“3 拍串行”</a></li><li class="toc-h3"><a href="#3-致命瓶颈二同一-kernel-内的寄存器并集膨胀">3. 致命瓶颈二：同一 Kernel 内的“寄存器并集膨胀”</a></li></ul></aside>
+    <aside class="toc-sidebar" aria-label="本页目录"><div class="toc-title">本页目录</div><ul class="toc-list"><li class="toc-h2"><a href="#1-双缓冲的硬件动机单缓冲主循环的屏障停顿模型">1. 双缓冲的硬件动机：单缓冲主循环的屏障停顿模型</a></li><li class="toc-h2"><a href="#2-kernel-11-源码全解与三级分块几何映射">2. Kernel 11 源码全解与三级分块几何映射</a></li><li class="toc-h3"><a href="#21-设备端辅助函数dbloadfromgmem-与-dbprocessfromsmem">2.1 设备端辅助函数：db::loadFromGmem 与 db::processFromSmem</a></li><li class="toc-h3"><a href="#22-核函数主体sgemmdoublebuffering含三阶段主循环与写回">2.2 核函数主体：sgemmDoubleBuffering（含三阶段主循环与写回）</a></li><li class="toc-h3"><a href="#23-srcrunnercu-中的两组实战配置a6000-vs-a100">2.3 src/runner.cu 中的两组实战配置（A6000 vs A100）</a></li><li class="toc-h3"><a href="#24-半块搬运索引与步长的完整推导">2.4 半块搬运索引与步长的完整推导</a></li><li class="toc-h2"><a href="#3-算术强度验算先排除带宽受限假说">3. 算术强度验算：先排除“带宽受限”假说</a></li><li class="toc-h2"><a href="#4-负优化主因一三阶段错相屏障墙与半块调度器饥饿">4. 负优化主因一：三阶段错相屏障墙与半块调度器饥饿</a></li><li class="toc-h3"><a href="#41-关键路径推导把2-块计算强行拉成3-拍串行">4.1 关键路径推导：把“2 块计算”强行拉成“3 拍串行”</a></li><li class="toc-h3"><a href="#42-为什么-ttextcomphalf-远大于-frac12-ttextcompall">4.2 为什么 $T_{\text{comp,half}}$ 远大于 $\frac{1}{2} T_{\text{comp,all}}$？</a></li><li class="toc-h2"><a href="#5-负优化主因二寄存器并集膨胀与-1-blocksm-锁死">5. 负优化主因二：寄存器并集膨胀与 1 Block/SM 锁死</a></li><li class="toc-h2"><a href="#6-次级微架构损耗shared-memory-32-bank-冲突与-epilogue-跨步写回">6. 次级微架构损耗：Shared Memory 32-Bank 冲突与 Epilogue 跨步写回</a></li><li class="toc-h3"><a href="#61-loadfromgmem-阶段写入-as-触发-4-way-bank-conflict">6.1 loadFromGmem 阶段：写入 As 触发 4-way Bank Conflict</a></li><li class="toc-h3"><a href="#62-processfromsmem-阶段读取-as-存在-2-way-bank-conflict">6.2 processFromSmem 阶段：读取 As 存在 2-way Bank Conflict</a></li><li class="toc-h3"><a href="#63-写回阶段epiloguetn-8-造成的-16-字节跨步间隙">6.3 写回阶段（Epilogue）：TN = 8 造成的 16 字节跨步间隙</a></li><li class="toc-h2"><a href="#7-自动调优脚本-kernel11autotunersh-审计与剪枝偏差">7. 自动调优脚本 kernel_11_autotuner.sh 审计与剪枝偏差</a></li><li class="toc-h2"><a href="#8-本章总结与演进路线">8. 本章总结与演进路线</a></li></ul></aside>
   </div>
   <div class="lightbox" id="imgLightbox" hidden><img id="lightboxImg" src="" alt="" /></div>
   <script src="../../assets/app.js"></script>

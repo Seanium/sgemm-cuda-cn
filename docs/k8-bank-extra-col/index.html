@@ -63,11 +63,112 @@
           <a href="../guide/k8-bank-extra-col/">切换至交互精学版 →</a>
         </div>
       </header>
-      <article class="prose"><p>在 Part 7 中，Kernel 7 尝试用线性化布局重排 <code>Bs</code> 虽然消除了读取侧的 Bank Conflict，却同时彻底摧毁了 <code>LDS.128</code> / <code>STS.128</code> 指令生成并引入了新的 2-way 写冲突，实测性能跌至 16,213.4 GFLOP/s。因此，在 <strong>Kernel 8（<code>8_kernel_bank_extra_col.cuh</code>）</strong> 中，Simon Boehm 转而测试教科书上经典的<strong>额外列填充（Extra-Col Padding）</strong>方案，并附带了离线模拟脚本 <strong><code>scripts/bank_calc.py</code></strong>。</p>
-<p>结果与 Kernel 7 相似：在 RTX A6000（$4096 \times 4096$ FP32）上，Kernel 8 实测吞吐量为 <strong>16,459.2 GFLOP/s（70.8% cuBLAS）</strong>，比 Kernel 7 略高 246 GFLOP/s，但仍比 Kernel 6（18,237.3 GFLOP/s）落后 <strong>9.7%</strong>。下面完整呈现上游源码与实验结论。</p>
-<h2 id="kernel-88kernelbankextracolcuhextracols-列填充法">Kernel 8：<code>8_kernel_bank_extra_col.cuh</code>（<code>extraCols</code> 列填充法）</h2>
-<p>在 Kernel 7 失败后，Simon Boehm 尝试了教科书上另一种常见的消除 Bank Conflict 手段：为共享内存数组 <code>Bs</code> 的每一行增加额外填充列（Padding），即设置 <code>const int extraCols = 5</code>，将 <code>Bs</code> 的行宽从 <code>BN</code>（128）拉长到 <code>BN + extraCols</code>（133），期望通过与 32 互质的行跨度错开相邻行的 Bank 映射，同时保留 <code>regN[i]</code> 沿列方向连续访问的结构。</p>
-<h3 id="完整源码srckernels8kernelbankextracolcuh">完整源码：<code>src/kernels/8_kernel_bank_extra_col.cuh</code></h3>
+      <article class="prose"><p>在 <a href="../k7-bank-conflicts/">Part 7（Kernel 7：共享内存线性化重排）</a> 中，Simon Boehm 通过将共享内存 <code>Bs</code> 沿后两维局部转置，虽然把读取端的 Shared Memory Bank Conflict（共享内存存储体冲突）降至 0-way，却因彻底摧毁 <code>LDS.128</code> / <code>STS.128</code> 向量指令并引入 2-way 写冲突，导致吞吐量跌至 <code>16,213.4 GFLOP/s</code>（比 <a href="../k6-vectorize/">Kernel 6</a> 慢 11.1%）。作为第二套对比实验，Simon Boehm 在 <strong>Kernel 8</strong>（<code>src/kernels/8_kernel_bank_extra_col.cuh</code>）中转而采用教科书上经典的<strong>额外列填充</strong>（Extra-Col Padding）方案——给 <code>Bs</code> 的每一行末尾追加 <code>extraCols = 5</code> 个填充元素，并在仓库中保留了配套离线计算脚本 <code>scripts/bank_calc.py</code>。</p>
+<p>在博客原文中，Simon Boehm 同样跳过了 Kernel 8，仅在 Kernel 9 标题旁注中一笔带过<button type="button" class="fn-ref" id="fnref-1" data-fn="1">[1]</button><span class="fn-inline" id="fn-inline-1" hidden><strong>[注 1]</strong> 原文出自 <code>siboehm.com/articles/22/CUDA-MMM</code> 的 Kernel 9 标题旁注（Sidenote 48）：“I skipped kernels 7 and 8, which I wrote while figuring out how to best eliminate shared memory bank conflicts. They eliminate the conflicts but were overall still slower, so I won’t cover them here.”</span>：</p>
+<blockquote>
+<p>“我跳过了 Kernel 7 和 Kernel 8，这两个内核是我研究如何最佳消除共享内存 Bank Conflict 时写的。它们消除了冲突，但整体运行速度反而更慢，因此这里不再展开讨论。”</p>
+</blockquote>
+<p>实测结果显示，在 NVIDIA RTX A6000（$4096 \times 4096$ FP32）上，Kernel 8 吞吐量为 <strong>16,459.2 GFLOP/s</strong>（70.8% cuBLAS），较 Kernel 7 小幅回升 <code>245.8 GFLOP/s</code>（+1.5%），但仍落后 Kernel 6（<code>18,237.3 GFLOP/s</code>）达 <strong>9.7%</strong>。更值得深究的是其背后的微架构反直觉现象：<strong><code>extraCols = 5</code> 不仅在数学上对 <code>Bs</code> 的行内读取冲突完全无效，反而因打破 16 字节对齐制造了更严重的 4-way 读/写冲突；它之所以仍比 Kernel 7 略快，纯粹是因为偶数步保住了部分 <code>LDS.128</code> / <code>LDS.64</code> 宽指令，降低了 MIO（Memory Input/Output）队列发射压力。</strong> 本章完整呈现上游源码、启动封装、基准数据与 <code>bank_calc.py</code>，并从 32-Bank 模运算、PTX / SASS 汇编形态与双层 Roofline 模型逐层剖析。</p>
+<hr>
+<h2 id="基准性能全景译自-readmemd">基准性能全景（译自 <code>README.md</code>）</h2>
+<p>上游仓库 <code>siboehm/SGEMM_CUDA</code> 的 <code>README.md</code> 记录了全部 12 个内核在 NVIDIA RTX A6000（Ampere 架构 GA102，Compute Capability 8.6）上的基准评测结果。原表按 $4096 \times 4096$ 矩阵规模下的实测 GFLOP/s 升序排列，Kernel 7 与 Kernel 8 均位于 Kernel 6 之前：</p>
+<figure class="book-figure"><img src="../assets/images/benchmark_results.png" alt="NVIDIA RTX A6000 上各版本 SGEMM 内核与 cuBLAS 跨矩阵尺寸的性能曲线（来自上游 README.md）" loading="lazy" /><figcaption>NVIDIA RTX A6000 上各版本 SGEMM 内核与 cuBLAS 跨矩阵尺寸的性能曲线（来自上游 README.md）</figcaption></figure>
+<div class="table-wrap"><table>
+<thead>
+<tr>
+<th style="text-align:left">内核版本</th>
+<th style="text-align:right">A6000 实测算力 (GFLOP/s)</th>
+<th style="text-align:right">相对 cuBLAS 性能</th>
+<th style="text-align:right">相对 Kernel 6 变化</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td style="text-align:left">1: Naive</td>
+<td style="text-align:right"><code>309.0</code></td>
+<td style="text-align:right">1.3%</td>
+<td style="text-align:right">-98.3%</td>
+</tr>
+<tr>
+<td style="text-align:left">2: GMEM Coalescing</td>
+<td style="text-align:right"><code>1986.5</code></td>
+<td style="text-align:right">8.5%</td>
+<td style="text-align:right">-89.1%</td>
+</tr>
+<tr>
+<td style="text-align:left">3: SMEM Caching</td>
+<td style="text-align:right"><code>2980.3</code></td>
+<td style="text-align:right">12.8%</td>
+<td style="text-align:right">-83.7%</td>
+</tr>
+<tr>
+<td style="text-align:left">4: 1D Blocktiling</td>
+<td style="text-align:right"><code>8474.7</code></td>
+<td style="text-align:right">36.5%</td>
+<td style="text-align:right">-53.5%</td>
+</tr>
+<tr>
+<td style="text-align:left">5: 2D Blocktiling</td>
+<td style="text-align:right"><code>15971.7</code></td>
+<td style="text-align:right">68.7%</td>
+<td style="text-align:right">-12.4%</td>
+</tr>
+<tr>
+<td style="text-align:left">7: Avoid Bank Conflicts (Linearize)</td>
+<td style="text-align:right"><code>16213.4</code></td>
+<td style="text-align:right">69.7%</td>
+<td style="text-align:right">-11.1%</td>
+</tr>
+<tr>
+<td style="text-align:left"><strong>8: Avoid Bank Conflicts (Offset)</strong></td>
+<td style="text-align:right"><strong><code>16459.2</code></strong></td>
+<td style="text-align:right"><strong>70.8%</strong></td>
+<td style="text-align:right"><strong>-9.7%</strong></td>
+</tr>
+<tr>
+<td style="text-align:left">11: Double Buffering</td>
+<td style="text-align:right"><code>17278.3</code></td>
+<td style="text-align:right">74.3%</td>
+<td style="text-align:right">-5.3%</td>
+</tr>
+<tr>
+<td style="text-align:left"><strong>6: Vectorized Mem Access</strong></td>
+<td style="text-align:right"><strong><code>18237.3</code></strong></td>
+<td style="text-align:right"><strong>78.4%</strong></td>
+<td style="text-align:right"><strong>基线 (0.0%)</strong></td>
+</tr>
+<tr>
+<td style="text-align:left">9: Autotuning</td>
+<td style="text-align:right"><code>19721.0</code></td>
+<td style="text-align:right">84.8%</td>
+<td style="text-align:right">+8.1%</td>
+</tr>
+<tr>
+<td style="text-align:left">10: Warptiling</td>
+<td style="text-align:right"><code>21779.3</code></td>
+<td style="text-align:right">93.7%</td>
+<td style="text-align:right">+19.4%</td>
+</tr>
+<tr>
+<td style="text-align:left">0: cuBLAS (FP32)</td>
+<td style="text-align:right"><code>23249.6</code></td>
+<td style="text-align:right">100.0%</td>
+<td style="text-align:right">+27.5%</td>
+</tr>
+</tbody>
+</table></div>
+<p>复现与剖析流程（译自上游 <code>README.md</code> 的 Setup 说明）：</p>
+<ol>
+<li>安装依赖：CUDA Toolkit 12、Python（含 Seaborn）、CMake、Ninja（见 <code>environment.yml</code>）。</li>
+<li>在 <code>CMakeLists.txt</code> 中按目标 GPU 的 Compute Capability 配置 NVCC 编译参数（例如 <code>set(CUDA_COMPUTE_CAPABILITY 80)</code>）。</li>
+<li>编译构建：<code>mkdir build &amp;&amp; cd build &amp;&amp; cmake .. &amp;&amp; cmake --build .</code></li>
+<li>运行 Kernel 8：<code>DEVICE=&lt;device_id&gt; ./sgemm 8</code></li>
+<li>使用 NVIDIA Nsight Compute（<code>ncu</code>）采集硬件计数器与 Bank Conflict 报告：<code>make profile KERNEL=8</code></li>
+</ol>
+<hr>
+<h2 id="完整源码与启动封装">完整源码与启动封装</h2>
+<h3 id="1-内核完整源码srckernels8kernelbankextracolcuh">1. 内核完整源码：<code>src/kernels/8_kernel_bank_extra_col.cuh</code></h3>
+<p>以下为 <code>siboehm/SGEMM_CUDA</code> 仓库中 Kernel 8 的完整原始实现（全部 103 行逐字保留）：</p>
 <pre><code class="hljs language-cpp"><span class="hljs-meta">#<span class="hljs-keyword">pragma</span> once</span>
 
 <span class="hljs-meta">#<span class="hljs-keyword">include</span> <span class="hljs-string">&lt;algorithm&gt;</span></span>
@@ -172,38 +273,419 @@
   }
 }
 </code></pre>
-<h3 id="逐行源码解析与性能退化原因">逐行源码解析与性能退化原因</h3>
-<p>Kernel 8 在 <code>Bs</code> 声明与读写中引入了 <code>extraCols = 5</code>（第 25–26 行、56–60 行、74 行），但这带来了三个直接问题：</p>
+<h3 id="2-启动配置封装srcrunnercu第-265287-行">2. 启动配置封装：<code>src/runner.cu</code>（第 265–287 行）</h3>
+<p>宿主端启动参数与 Kernel 6、Kernel 7 保持完全一致，主路径采用 $BM = BN = 128$、$BK = TM = TN = 8$，每个 Thread Block 包含 $(128 \times 128) / (8 \times 8) = 256$ 个线程（8 个 Warp）：</p>
+<pre><code class="hljs language-cpp"><span class="hljs-function"><span class="hljs-type">void</span> <span class="hljs-title">runSgemmResolveBankExtraCol</span><span class="hljs-params">(<span class="hljs-type">int</span> M, <span class="hljs-type">int</span> N, <span class="hljs-type">int</span> K, <span class="hljs-type">float</span> alpha, <span class="hljs-type">float</span> *A,
+                                 <span class="hljs-type">float</span> *B, <span class="hljs-type">float</span> beta, <span class="hljs-type">float</span> *C)</span> </span>{
+  <span class="hljs-type">const</span> uint BK = <span class="hljs-number">8</span>;
+  <span class="hljs-type">const</span> uint TM = <span class="hljs-number">8</span>;
+  <span class="hljs-type">const</span> uint TN = <span class="hljs-number">8</span>;
+  <span class="hljs-keyword">if</span> (M &gt;= <span class="hljs-number">128</span> <span class="hljs-keyword">and</span> N &gt;= <span class="hljs-number">128</span>) {
+    <span class="hljs-type">const</span> uint BM = <span class="hljs-number">128</span>;
+    <span class="hljs-type">const</span> uint BN = <span class="hljs-number">128</span>;
+    <span class="hljs-function">dim3 <span class="hljs-title">gridDim</span><span class="hljs-params">(CEIL_DIV(N, BN), CEIL_DIV(M, BM))</span></span>;
+    <span class="hljs-function">dim3 <span class="hljs-title">blockDim</span><span class="hljs-params">((BM * BN) / (TM * TN))</span></span>;
+    sgemmResolveBankExtraCol&lt;BM, BN, BK, TM, TN&gt;
+        &lt;&lt;&lt;gridDim, blockDim&gt;&gt;&gt;(M, N, K, alpha, A, B, beta, C);
+  } <span class="hljs-keyword">else</span> {
+    <span class="hljs-comment">// this is a hacky solution to the underlying problem</span>
+    <span class="hljs-comment">// of not having proper bounds checking in the kernel</span>
+    <span class="hljs-type">const</span> uint BM = <span class="hljs-number">64</span>;
+    <span class="hljs-type">const</span> uint BN = <span class="hljs-number">64</span>;
+    <span class="hljs-function">dim3 <span class="hljs-title">gridDim</span><span class="hljs-params">(CEIL_DIV(N, BN), CEIL_DIV(M, BM))</span></span>;
+    <span class="hljs-function">dim3 <span class="hljs-title">blockDim</span><span class="hljs-params">((BM * BN) / (TM * TN))</span></span>;
+    sgemmResolveBankExtraCol&lt;BM, BN, BK, TM, TN&gt;
+        &lt;&lt;&lt;gridDim, blockDim&gt;&gt;&gt;(M, N, K, alpha, A, B, beta, C);
+  }
+}
+</code></pre>
+<hr>
+<h2 id="逐行源码解析extracols-5-与-kernel-6-的精确差异">逐行源码解析：<code>extraCols = 5</code> 与 Kernel 6 的精确差异</h2>
+<p>将 <code>8_kernel_bank_extra_col.cuh</code> 与基线 <a href="../k6-vectorize/">Kernel 6（<code>6_kernel_vectorize.cuh</code>）</a> 逐行比对，全部修改仅集中在 <code>Bs</code> 的共享内存声明、写入与读取三处；<code>As</code> 的转置加载、$8 \times 8$ 寄存器外积计算以及 <code>C</code> 的 <code>float4</code> 向量化写回均原封不动：</p>
+<pre><code class="hljs language-diff">   // allocate space for the current blocktile in smem
+   __shared__ float As[BM * BK];
+<span class="hljs-deletion">-  __shared__ float Bs[BK * BN];</span>
+<span class="hljs-addition">+  const int extraCols = 5;</span>
+<span class="hljs-addition">+  __shared__ float Bs[BK * (BN + extraCols)];</span>
+</code></pre>
+<pre><code class="hljs language-diff"><span class="hljs-deletion">-    reinterpret_cast&lt;float4 *&gt;(&amp;Bs[innerRowB * BN + innerColB * 4])[0] =</span>
+<span class="hljs-deletion">-        reinterpret_cast&lt;float4 *&gt;(&amp;B[innerRowB * N + innerColB * 4])[0];</span>
+<span class="hljs-addition">+    tmp = reinterpret_cast&lt;float4 *&gt;(&amp;B[innerRowB * N + innerColB * 4])[0];</span>
+<span class="hljs-addition">+    Bs[innerRowB * (BN + extraCols) + innerColB * 4 + 0] = tmp.x;</span>
+<span class="hljs-addition">+    Bs[innerRowB * (BN + extraCols) + innerColB * 4 + 1] = tmp.y;</span>
+<span class="hljs-addition">+    Bs[innerRowB * (BN + extraCols) + innerColB * 4 + 2] = tmp.z;</span>
+<span class="hljs-addition">+    Bs[innerRowB * (BN + extraCols) + innerColB * 4 + 3] = tmp.w;</span>
+</code></pre>
+<pre><code class="hljs language-diff">       for (uint i = 0; i &lt; TN; ++i) {
+<span class="hljs-deletion">-        regN[i] = Bs[dotIdx * BN + threadCol * TN + i];</span>
+<span class="hljs-addition">+        regN[i] = Bs[dotIdx * (BN + extraCols) + threadCol * TN + i];</span>
+       }
+</code></pre>
+<p>逐项检查这三处改动的静态属性：</p>
 <ol>
-<li>
-<p><strong>破坏 128-bit（16 字节）地址对齐，同时丧失 <code>STS.128</code> 与大部分 <code>LDS.128</code></strong></p>
+<li><strong>共享内存容量与 Occupancy（占用率）影响</strong>：
 <ul>
-<li>128-bit 向量化指令（<code>STS.128</code> / <code>LDS.128</code>）要求起始地址必须是 <strong>16 字节（即 4 个 <code>float</code>）的整数倍</strong>。</li>
-<li>当 $BN = 128,\; \text{extraCols} = 5$ 时，行跨度为 $133$ 个 <code>float</code>（$133 \bmod 4 = 1$）。</li>
-<li><strong>写入端（第 57–60 行）</strong>：对于非 4 倍数行（<code>innerRowB = 1, 2, 3, 5, 6, 7</code>），<code>&amp;Bs[innerRowB * 133 + innerColB * 4]</code> 不再 16 字节对齐，因此代码被迫将原本 1 条 <code>STS.128</code> 拆成 4 条标量 <code>STS</code>。更严重的是，32 个线程按 <code>innerColB * 4 + j</code> 以步长 4 写入标量 <code>float</code> 时，由于 $\gcd(4, 32) = 4$，仅命中 8 个 Bank，原本 0 冲突的 <code>STS.128</code> 瞬间退化成了 <strong>4 条各带 4-way 冲突的标量 <code>STS</code></strong>！</li>
-<li><strong>读取端（第 73–75 行）</strong>：内层循环 <code>dotIdx = 0..7</code> 展开后，只有 <code>dotIdx = 0, 4</code> 的行首偏移是 4 的倍数（可生成 <code>LDS.128</code>）；<code>dotIdx = 2, 6</code> 仅为 2 的倍数（退化为 <code>LDS.64</code>，4 条指令）；而 <code>dotIdx = 1, 3, 5, 7</code> 完全无法对齐（退化为 8 条标量 <code>LDS</code>）。</li>
+<li><code>As</code> 保持 $128 \times 8 = 1{,}024$ 个 <code>float</code>（4,096 B）；</li>
+<li><code>Bs</code> 从 $8 \times 128 = 1{,}024$ 个 <code>float</code>（4,096 B）扩大至 $8 \times (128 + 5) = 1{,}064$ 个 <code>float</code>（4,256 B），仅增加 160 字节（+3.9%）；</li>
+<li>单 Block 总共享内存用量由 8,192 B 微增至 8,352 B。在 GA102（每 SM 最高 100 KB SMEM、最多 48 个常驻 Warp）上，该增量远未触及 SMEM 容量上限，不会降低线程块占用率。</li>
 </ul>
 </li>
-<li>
-<p><strong>对同一 Warp 内的 <code>Bs</code> 行内读取冲突实际无效</strong></p>
+<li><strong>模板参数通用性与小矩阵分支说明</strong>：
 <ul>
-<li>仔细考察第 74 行的 Bank 映射：
-\[\text{bank}(\text{threadCol}) = \big(\underbrace{\text{dotIdx} \cdot 133}_{\text{全 Warp 相同常数}} + \text{threadCol} \cdot 8 + i\big) \bmod 32\]</li>
-<li>在任意一次 <code>dotIdx</code> 迭代中，同一 Warp 内的 32 个线程共享<strong>完全相同的 <code>dotIdx</code></strong>。因此 <code>dotIdx * 5</code> 只是把所有 32 个线程的 Bank 编号统一平移了相同的偏移量，<code>threadCol = k</code> 与 <code>threadCol = k + 4</code> 之间相差 $4 \times 8 = 32 \equiv 0 \pmod{32}$ 个 Bank 的碰撞关系<strong>丝毫未变</strong>！</li>
-<li>行尾 Padding 仅对<strong>跨行访问（同一 Warp 内不同线程访问不同行）</strong>有效，无法解决单行内步长为 <code>TN = 8</code> 引起的 Bank Conflict。</li>
+<li>相比 Kernel 7 在代码中硬编码了跨度 <code>16</code> 与 <code>8</code>，Kernel 8 全程使用模板参数 <code>BN + extraCols</code> 与 <code>TN</code>，不会在 <code>BM = BN = 64</code> 分支上因跨度硬编码触发 <code>Bs</code> 下标越界；不过与 Kernel 6、Kernel 7 相同，当 <code>runner.cu</code> 回退到 <code>BM = BN = 64</code> 时，Block 仅有 64 个线程，单次 <code>float4</code> 加载仅覆盖 <code>As</code> 的前 32 行与 <code>Bs</code> 的前 4 行，因此主测试路径始终对应 <code>BM = BN = 128</code> 的大矩阵配置。</li>
 </ul>
 </li>
-<li>
-<p><strong>为何 Kernel 8（16,459.2 GFLOP/s）略快于 Kernel 7（16,213.4 GFLOP/s），仍大幅落后于 Kernel 6（18,237.3 GFLOP/s）？</strong></p>
+<li><strong>设计初衷</strong>：
 <ul>
-<li>相比 Kernel 7 所有 8 次 <code>dotIdx</code> 全部退化为 8 条标量 <code>LDS</code> 且伴有复杂的 <code>% 2</code>、<code>/ 2</code> 地址重排，Kernel 8 在 <code>dotIdx = 0, 4</code> 仍保留了 <code>LDS.128</code>、在 <code>dotIdx = 2, 6</code> 可退而使用 <code>LDS.64</code>，平均每步 <code>Bs</code> 加载指令数约 5.5 条（低于 K7 的 8 条），地址算术开销也更低，因此略快于 K7；但相比 Kernel 6 稳定的 2 条 <code>LDS.128</code> + 1 条无冲突 <code>STS.128</code>，依然损失了约 9.7% 的实测吞吐量。</li>
+<li>在 <a href="../k7-bank-conflicts/">Kernel 7</a> 将 <code>Bs</code> 线性重排后，读取端连续访问被彻底拆散，完全丧失了向量化机会。Kernel 8 试图保留每行内部 <code>threadCol * TN + i</code>（<code>i = 0..7</code>）连续排布的结构，仅通过在行尾附加与 32 互质的填充列 <code>extraCols = 5</code>（行跨度变为 $128 + 5 = 133$），寄希望于错开 Bank 编号以消除冲突。</li>
 </ul>
 </li>
 </ol>
 <hr>
-<h2 id="辅助脚本scriptsbankcalcpybank-conflict-离线计算脚本">辅助脚本：<code>scripts/bank_calc.py</code>（Bank Conflict 离线计算脚本）</h2>
-<p>上游仓库还保留了 Simon Boehm 在调试 Padding 方案时随手编写的 Python 脚本 <code>scripts/bank_calc.py</code>，用于离线模拟一个 32 线程 Warp 在不同行跨度（32 vs 33）下的 Bank 命中分布与冲突路数。</p>
-<h3 id="完整源码scriptsbankcalcpy">完整源码：<code>scripts/bank_calc.py</code></h3>
+<h2 id="共享内存-bank-冲突与-16-字节对齐双重失效证明">共享内存 Bank 冲突与 16 字节对齐双重失效证明</h2>
+<p>在 Ampere（GA102）SM 中，共享内存由 32 个 32-bit（4 字节）宽的 SRAM Bank 循环交错组成，按 <code>float</code> 索引的 Bank 映射为 $\text{bank}(\text{idx}) = \text{idx} \bmod 32$，Crossbar（交叉开关）单周期峰值带宽为 $32 \times 4 = 128\text{ B/cycle}$。同时，128-bit 向量访存指令（<code>LDS.128</code> / <code>STS.128</code>）要求起始地址严格满足 <strong>16 字节（即 4 个 <code>float</code>）对齐</strong>，64-bit 指令（<code>LDS.64</code>）要求 <strong>8 字节（2 个 <code>float</code>）对齐</strong>。</p>
+<p>以此硬件约束检验 Kernel 8 的写入端与读取端，会发现 <code>extraCols = 5</code> 触发了<strong>写入端恶化</strong>与<strong>读取端双重失效</strong>。</p>
+<h3 id="1-写入端b-bs第-5660-行丧失-sts128-并新引入-4-way-写冲突">1. 写入端（<code>B → Bs</code>，第 56–60 行）：丧失 <code>STS.128</code> 并新引入 4-way 写冲突</h3>
+<p>在主路径 $BM = BN = 128$、$BK = TM = TN = 8$ 下，256 个线程构成 8 个 Warp（编号 $w \in [0, 7]$），每个 Warp 内的 32 个 Lane（编号 $l \in [0, 31]$）计算得到：</p>
+<p>\[\text{innerRowB} = \left\lfloor \frac{\text{threadIdx.x}}{32} \right\rfloor = w, \qquad \text{innerColB} = \text{threadIdx.x} \bmod 32 = l\]</p>
+<p>即同一个 Warp 内的全部 32 个线程共同写入 <code>Bs</code> 的同一行 <code>w</code>，每个线程把从全局内存经 <code>LDG.E.128</code> 读回的 <code>float4</code>（<code>tmp.x/y/z/w</code>）写入行内偏移 <code>4l + j</code>（$j \in \{0, 1, 2, 3\}$）。</p>
+<p><strong>第一重打击：16 字节对齐被破坏，无法使用 <code>STS.128</code>。</strong></p>
+<p>第 $w$ 行的行首偏移为 $133w$ 个 <code>float</code>（$532w$ 字节）。由于 $133 \bmod 4 = 1$：</p>
+<ul>
+<li>只有 $w \in \{0, 4\}$ 两行满足 16 字节对齐；</li>
+<li>其余 6 个 Warp（$w \in \{1, 2, 3, 5, 6, 7\}$）的行首地址均不是 16 字节的整数倍，硬件禁止对其执行 128-bit 向量存储（强行 <code>reinterpret_cast&lt;float4 *&gt;</code> 会直接触发 <code>misaligned address</code> 运行时异常）。</li>
+</ul>
+<p>因此源码第 57–60 行被迫将 <code>float4</code> 拆解为 4 次独立的 32-bit 标量赋值，NVCC 编译出 <strong>4 条标量 <code>STS</code> 指令</strong>（PTX 为 <code>st.shared.f32</code>）。</p>
+<p><strong>第二重打击：步长 4 标量写引发 4-way Bank Conflict，写带宽暴跌至峰值的 25%。</strong></p>
+<p>考察第 $w$ 个 Warp 在执行第 $j$ 条标量 <code>STS</code> 指令时，Lane $l$ 写入的共享内存下标与 Bank 编号（注意 $133 \equiv 5 \pmod{32}$）：</p>
+<p>\[\text{idx}_j(w, l) = 133w + 4l + j\]</p>
+<p>\[\text{bank}_j(w, l) = (5w + 4l + j) \bmod 32\]</p>
+<p>对同一个 Warp 而言，$5w + j$ 是全 Warp 共享的常数，相邻 Lane 之间的 Bank 步长为 $s = 4$。由初等数论可得：</p>
+<p>\[\text{冲突路数} = \gcd(4, 32) = 4\text{-way}, \qquad \text{活跃 Bank 数} = \frac{32}{\gcd(4, 32)} = 8 / 32\]</p>
+<p>具体而言，Lane $l$、$l + 8$、$l + 16$、$l + 24$ 写入 4 个互异地址（相距 $32, 64, 96$ 个 <code>float</code>），却精准撞在同一个 Bank 上。以 Warp 0 写入 <code>tmp.x</code>（$w = 0, j = 0$）为例：</p>
+<div class="table-wrap"><table>
+<thead>
+<tr>
+<th style="text-align:center">冲突组</th>
+<th style="text-align:center">发起写入的 4 个 Lane</th>
+<th style="text-align:center">写入 <code>Bs</code> 下标（<code>float</code>）</th>
+<th style="text-align:center">命中 Bank 编号</th>
+<th style="text-align:left">冲突状态</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td style="text-align:center">组 0</td>
+<td style="text-align:center"><code>0, 8, 16, 24</code></td>
+<td style="text-align:center"><code>0, 32, 64, 96</code></td>
+<td style="text-align:center"><strong>Bank 0</strong></td>
+<td style="text-align:left"><strong>4-way Conflict</strong></td>
+</tr>
+<tr>
+<td style="text-align:center">组 1</td>
+<td style="text-align:center"><code>1, 9, 17, 25</code></td>
+<td style="text-align:center"><code>4, 36, 68, 100</code></td>
+<td style="text-align:center"><strong>Bank 4</strong></td>
+<td style="text-align:left"><strong>4-way Conflict</strong></td>
+</tr>
+<tr>
+<td style="text-align:center">组 2</td>
+<td style="text-align:center"><code>2, 10, 18, 26</code></td>
+<td style="text-align:center"><code>8, 40, 72, 104</code></td>
+<td style="text-align:center"><strong>Bank 8</strong></td>
+<td style="text-align:left"><strong>4-way Conflict</strong></td>
+</tr>
+<tr>
+<td style="text-align:center">组 3</td>
+<td style="text-align:center"><code>3, 11, 19, 27</code></td>
+<td style="text-align:center"><code>12, 44, 76, 108</code></td>
+<td style="text-align:center"><strong>Bank 12</strong></td>
+<td style="text-align:left"><strong>4-way Conflict</strong></td>
+</tr>
+<tr>
+<td style="text-align:center">组 4</td>
+<td style="text-align:center"><code>4, 12, 20, 28</code></td>
+<td style="text-align:center"><code>16, 48, 80, 112</code></td>
+<td style="text-align:center"><strong>Bank 16</strong></td>
+<td style="text-align:left"><strong>4-way Conflict</strong></td>
+</tr>
+<tr>
+<td style="text-align:center">组 5</td>
+<td style="text-align:center"><code>5, 13, 21, 29</code></td>
+<td style="text-align:center"><code>20, 52, 84, 116</code></td>
+<td style="text-align:center"><strong>Bank 20</strong></td>
+<td style="text-align:left"><strong>4-way Conflict</strong></td>
+</tr>
+<tr>
+<td style="text-align:center">组 6</td>
+<td style="text-align:center"><code>6, 14, 22, 30</code></td>
+<td style="text-align:center"><code>24, 56, 88, 120</code></td>
+<td style="text-align:center"><strong>Bank 24</strong></td>
+<td style="text-align:left"><strong>4-way Conflict</strong></td>
+</tr>
+<tr>
+<td style="text-align:center">组 7</td>
+<td style="text-align:center"><code>7, 15, 23, 31</code></td>
+<td style="text-align:center"><code>28, 60, 92, 124</code></td>
+<td style="text-align:center"><strong>Bank 28</strong></td>
+<td style="text-align:left"><strong>4-way Conflict</strong></td>
+</tr>
+</tbody>
+</table></div>
+<p>其余 24 个 Bank 在该条 <code>STS</code> 执行期间完全闲置！原本在 Kernel 6 中只需 <strong>1 条 0-way 冲突的 <code>STS.128</code></strong>（4 个 8 线程子事务各 1 周期，共 4 个 Bank 周期，满载 128 B/cycle），在 Kernel 8 中退化成了 <strong>4 条各带 4-way 冲突的标量 <code>STS</code></strong>（共需 $4 \times 4 = 16$ 个 Bank 周期，写带宽骤降至 32 B/cycle），甚至比 Kernel 7 的 2-way 写冲突（8 个 Bank 周期，64 B/cycle）还慢一倍。</p>
+<h3 id="2-读取端bs-regn第-7375-行行尾填充对行内冲突恒等无效且加剧碰撞">2. 读取端（<code>Bs → regN</code>，第 73–75 行）：行尾填充对行内冲突恒等无效且加剧碰撞</h3>
+<p>再考察内层循环对 <code>Bs</code> 的读取（其中 <code>threadCol = threadIdx.x % 16</code> $\in [0, 15]$，<code>TN = 8</code>）：</p>
+<pre><code class="hljs language-cpp"><span class="hljs-keyword">for</span> (uint i = <span class="hljs-number">0</span>; i &lt; TN; ++i) {
+  regN[i] = Bs[dotIdx * (BN + extraCols) + threadCol * TN + i];
+}
+</code></pre>
+<p><strong>一般性数学证明（任意行尾填充 $\Delta = \text{extraCols} \ge 0$ 均无效）：</strong></p>
+<p>在任意一次固定的 <code>dotIdx</code> 迭代中，同一 Warp 内的全部 32 个线程执行完全相同的 <code>dotIdx</code>。设行尾填充列数为任意非负整数 $\Delta$（Kernel 8 中 $\Delta = 5$），则各线程读取元素的 Bank 编号为：</p>
+<p>\[\text{bank}(\text{dotIdx}, \text{threadCol}, i) = \Big(\big(128 + \Delta\big) \cdot \text{dotIdx} + 8 \cdot \text{threadCol} + i\Big) \bmod 32 = \Big(\underbrace{(\Delta \cdot \text{dotIdx}) \bmod 32}_{\text{全 Warp 公共常数偏移 } C} + 8 \cdot \text{threadCol} + i\Big) \bmod 32\]</p>
+<p>由于 $C = (\Delta \cdot \text{dotIdx}) \bmod 32$ 对同一 Warp 内的 32 个线程取<strong>完全相同的值</strong>，它仅仅对 32 个 Bank 编号做了一次整体循环平移，<strong>丝毫不改变任意两个线程之间的 Bank 差值</strong>：</p>
+<p>\[\text{bank}(\text{dotIdx}, \text{threadCol}_a, i) - \text{bank}(\text{dotIdx}, \text{threadCol}_b, i) \equiv 8(\text{threadCol}_a - \text{threadCol}_b) \pmod{32}\]</p>
+<p>由此可以直接得出一条确定性结论：<strong>行尾列填充仅对“跨行访问”（同一 Warp 内不同线程访问不同行）有效；对于 Kernel 8 这种同一 Warp 齐读同一行 <code>dotIdx</code> 的行内步长访问，无论 <code>extraCols</code> 取 1、5 还是任何整数，都绝无可能消除 Bank 碰撞。</strong> 具体分为两种情形：</p>
+<ul>
+<li>若 $\Delta \equiv 0 \pmod{4}$（例如 <code>extraCols = 4</code>）：每行起始地址仍保持 16 字节对齐，编译器维持 <code>LDS.128</code> 与 <code>STS.128</code>，冲突仍为 Kernel 6 的 2-way，属于零收益、纯浪费 SMEM 的空操作。</li>
+<li>若 $\Delta \not\equiv 0 \pmod{4}$（如 Kernel 8 的 <code>extraCols = 5</code> 或常见的 <code>extraCols = 1</code>）：不仅未能消除 2-way 冲突，反而按 <code>dotIdx mod 4</code> 的周期性破坏了 6/8 行上的 16 字节对齐，迫使编译器把 <code>LDS.128</code> 降级为 <code>LDS.64</code> 和标量 <code>LDS</code>——<strong>而从 <code>LDS.128</code> 降级到 <code>LDS.64</code> / 标量 <code>LDS</code> 后，单次访存事务覆盖的 <code>threadCol</code> 跨度扩大，冲突路数反而从 2-way 恶化为 4-way！</strong></li>
+</ul>
+<p>对 <code>BK = 8</code> 全部展开后的 8 步 <code>dotIdx</code> 逐一验算如下：</p>
+<div class="table-wrap"><table>
+<thead>
+<tr>
+<th style="text-align:center"><code>dotIdx</code></th>
+<th style="text-align:center">行首偏移 <code>dotIdx * 133</code>（<code>float</code>）</th>
+<th style="text-align:center">起始地址对齐</th>
+<th style="text-align:center">公共 Bank 平移 $C$</th>
+<th style="text-align:left">编译器可生成的最宽指令</th>
+<th style="text-align:center">单步 <code>Bs</code> 加载指令数</th>
+<th style="text-align:center">单相覆盖 <code>threadCol</code> 集合</th>
+<th style="text-align:left">读取端冲突路数与活跃 Bank</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td style="text-align:center"><code>0</code></td>
+<td style="text-align:center"><code>0</code></td>
+<td style="text-align:center"><strong>16 B</strong></td>
+<td style="text-align:center"><code>0</code></td>
+<td style="text-align:left"><code>ld.shared.v4.f32</code>（<code>LDS.128</code>）</td>
+<td style="text-align:center"><strong>2</strong></td>
+<td style="text-align:center">8 线程/相（<code>0..7</code> / <code>8..15</code>）</td>
+<td style="text-align:left">2-way（16/32 Bank，64 B/cycle）</td>
+</tr>
+<tr>
+<td style="text-align:center"><code>1</code></td>
+<td style="text-align:center"><code>133</code></td>
+<td style="text-align:center">4 B</td>
+<td style="text-align:center"><code>5</code></td>
+<td style="text-align:left"><code>ld.shared.f32</code>（标量 <code>LDS</code>）</td>
+<td style="text-align:center"><strong>8</strong></td>
+<td style="text-align:center">32 线程同发（含 16 个互异 <code>threadCol</code>）</td>
+<td style="text-align:left"><strong>4-way</strong>（仅 4/32 Bank，16 B/cycle）</td>
+</tr>
+<tr>
+<td style="text-align:center"><code>2</code></td>
+<td style="text-align:center"><code>266</code></td>
+<td style="text-align:center">8 B</td>
+<td style="text-align:center"><code>10</code></td>
+<td style="text-align:left"><code>ld.shared.v2.f32</code>（<code>LDS.64</code>）</td>
+<td style="text-align:center"><strong>4</strong></td>
+<td style="text-align:center">16 线程/相（全部 <code>0..15</code>）</td>
+<td style="text-align:left"><strong>4-way</strong>（仅 8/32 Bank，32 B/cycle）</td>
+</tr>
+<tr>
+<td style="text-align:center"><code>3</code></td>
+<td style="text-align:center"><code>399</code></td>
+<td style="text-align:center">4 B</td>
+<td style="text-align:center"><code>15</code></td>
+<td style="text-align:left"><code>ld.shared.f32</code>（标量 <code>LDS</code>）</td>
+<td style="text-align:center"><strong>8</strong></td>
+<td style="text-align:center">32 线程同发（含 16 个互异 <code>threadCol</code>）</td>
+<td style="text-align:left"><strong>4-way</strong>（仅 4/32 Bank，16 B/cycle）</td>
+</tr>
+<tr>
+<td style="text-align:center"><code>4</code></td>
+<td style="text-align:center"><code>532</code></td>
+<td style="text-align:center"><strong>16 B</strong></td>
+<td style="text-align:center"><code>20</code></td>
+<td style="text-align:left"><code>ld.shared.v4.f32</code>（<code>LDS.128</code>）</td>
+<td style="text-align:center"><strong>2</strong></td>
+<td style="text-align:center">8 线程/相（<code>0..7</code> / <code>8..15</code>）</td>
+<td style="text-align:left">2-way（16/32 Bank，64 B/cycle）</td>
+</tr>
+<tr>
+<td style="text-align:center"><code>5</code></td>
+<td style="text-align:center"><code>665</code></td>
+<td style="text-align:center">4 B</td>
+<td style="text-align:center"><code>25</code></td>
+<td style="text-align:left"><code>ld.shared.f32</code>（标量 <code>LDS</code>）</td>
+<td style="text-align:center"><strong>8</strong></td>
+<td style="text-align:center">32 线程同发（含 16 个互异 <code>threadCol</code>）</td>
+<td style="text-align:left"><strong>4-way</strong>（仅 4/32 Bank，16 B/cycle）</td>
+</tr>
+<tr>
+<td style="text-align:center"><code>6</code></td>
+<td style="text-align:center"><code>798</code></td>
+<td style="text-align:center">8 B</td>
+<td style="text-align:center"><code>30</code></td>
+<td style="text-align:left"><code>ld.shared.v2.f32</code>（<code>LDS.64</code>）</td>
+<td style="text-align:center"><strong>4</strong></td>
+<td style="text-align:center">16 线程/相（全部 <code>0..15</code>）</td>
+<td style="text-align:left"><strong>4-way</strong>（仅 8/32 Bank，32 B/cycle）</td>
+</tr>
+<tr>
+<td style="text-align:center"><code>7</code></td>
+<td style="text-align:center"><code>931</code></td>
+<td style="text-align:center">4 B</td>
+<td style="text-align:center"><code>3</code></td>
+<td style="text-align:left"><code>ld.shared.f32</code>（标量 <code>LDS</code>）</td>
+<td style="text-align:center"><strong>8</strong></td>
+<td style="text-align:center">32 线程同发（含 16 个互异 <code>threadCol</code>）</td>
+<td style="text-align:left"><strong>4-way</strong>（仅 4/32 Bank，16 B/cycle）</td>
+</tr>
+</tbody>
+</table></div>
+<p>为什么 <code>dotIdx = 1, 3, 5, 7</code> 退化为标量 <code>LDS</code> 后，冲突反而从 2-way 恶化成了 <strong>4-way</strong>？</p>
+<ul>
+<li>在 <code>LDS.128</code> 中，硬件按 8 线程（Quarter-Warp）拆分发射，第一相仅含 <code>threadCol = 0..7</code>，因此只有相距 4 的两组（如 <code>0</code> 与 <code>4</code>）碰撞，呈现 <strong>2-way 冲突</strong>（16/32 Bank 活跃）；</li>
+<li>一旦退化为 32-bit 标量 <code>LDS</code>，全 Warp 32 个线程在同一个周期同时发起请求（Lanes <code>0..15</code> 覆盖全部 16 个互异 <code>threadCol</code>，Lanes <code>16..31</code> 与前者同址广播）。此时 <code>threadCol ∈ {0, 4, 8, 12}</code> 四个互异地址全部撞在 Bank <code>(C + i) mod 32</code>，<code>{1, 5, 9, 13}</code> 全部撞在 Bank <code>(C + 8 + i) mod 32</code>，以此类推——<strong>整条指令仅激活 4/32 个 Bank（16 B/cycle），冲突直接翻倍为 4-way！</strong></li>
+<li>同理，在 <code>dotIdx = 2, 6</code> 的 <code>LDS.64</code> 中，硬件按 16 线程（Half-Warp）拆分为两相，第一相 Lanes <code>0..15</code> 同样一次性包含全部 16 个 <code>threadCol</code>，每相激活 8/32 个 Bank（32 B/cycle），同样触发 <strong>4-way 冲突</strong>。</li>
+</ul>
+<hr>
+<h2 id="ptx-sass-指令级分析mio-队列账本与-roofline-模型">PTX / SASS 指令级分析、MIO 队列账本与 Roofline 模型</h2>
+<h3 id="1-展开循环后的-ptx-sass-指令形态对比">1. 展开循环后的 PTX / SASS 指令形态对比</h3>
+<p>在 <code>BK = 8</code> 这一编译期常量循环完全展开后，Kernel 8 对 <code>Bs</code> 的存储与三类对齐步长的加载在 PTX / SASS 层面呈现如下结构：</p>
+<pre><code class="hljs">// 1. B -&gt; Bs 写入端（所有 Warp 均被迫拆为 4 条标量写，各带 4-way 冲突）
+ld.global.v4.f32   {t0, t1, t2, t3}, [b_gmem_addr];    // SASS: LDG.E.128
+st.shared.f32      [bs_store_addr + 0],  t0;           // SASS: STS (4-way conflict)
+st.shared.f32      [bs_store_addr + 4],  t1;           // SASS: STS (4-way conflict)
+st.shared.f32      [bs_store_addr + 8],  t2;           // SASS: STS (4-way conflict)
+st.shared.f32      [bs_store_addr + 12], t3;           // SASS: STS (4-way conflict)
+
+// 2. Bs -&gt; regN 读取端：dotIdx = 0, 4（16B 对齐，保住 2 条 LDS.128，2-way 冲突）
+ld.shared.v4.f32   {rN0, rN1, rN2, rN3}, [bs_row04 + 0];   // SASS: LDS.128
+ld.shared.v4.f32   {rN4, rN5, rN6, rN7}, [bs_row04 + 16];  // SASS: LDS.128
+
+// 3. Bs -&gt; regN 读取端：dotIdx = 2, 6（仅 8B 对齐，退化为 4 条 LDS.64，4-way 冲突）
+ld.shared.v2.f32   {rN0, rN1}, [bs_row26 + 0];         // SASS: LDS.64
+ld.shared.v2.f32   {rN2, rN3}, [bs_row26 + 8];         // SASS: LDS.64
+ld.shared.v2.f32   {rN4, rN5}, [bs_row26 + 16];        // SASS: LDS.64
+ld.shared.v2.f32   {rN6, rN7}, [bs_row26 + 24];        // SASS: LDS.64
+
+// 4. Bs -&gt; regN 读取端：dotIdx = 1, 3, 5, 7（仅 4B 对齐，退化为 8 条标量 LDS，4-way 冲突）
+ld.shared.f32      rN0, [bs_row1357 + 0];              // SASS: LDS (4/32 banks)
+ld.shared.f32      rN1, [bs_row1357 + 4];              // SASS: LDS (4/32 banks)
+ld.shared.f32      rN2, [bs_row1357 + 8];              // SASS: LDS (4/32 banks)
+ld.shared.f32      rN3, [bs_row1357 + 12];             // SASS: LDS (4/32 banks)
+ld.shared.f32      rN4, [bs_row1357 + 16];             // SASS: LDS (4/32 banks)
+ld.shared.f32      rN5, [bs_row1357 + 20];             // SASS: LDS (4/32 banks)
+ld.shared.f32      rN6, [bs_row1357 + 24];             // SASS: LDS (4/32 banks)
+ld.shared.f32      rN7, [bs_row1357 + 28];             // SASS: LDS (4/32 banks)
+</code></pre>
+<h3 id="2-每-warp-每-k-tilebk-8全量指令与-bank-周期账本">2. 每 Warp / 每 K-Tile（$BK = 8$）全量指令与 Bank 周期账本</h3>
+<p>将单个 Warp 在一次外层 <code>bkIdx</code> 迭代（$BK = 8$）内的共享内存指令数、Bank 周期下界与计算指令数横向对比 Kernel 6、Kernel 7 与 Kernel 8：</p>
+<div class="table-wrap"><table>
+<thead>
+<tr>
+<th style="text-align:left">对比维度（每 Warp / 每 K-Tile 迭代，$BM=BN=128, BK=TM=TN=8$）</th>
+<th style="text-align:left">Kernel 6（Vectorize）</th>
+<th style="text-align:left">Kernel 7（Linearize）</th>
+<th style="text-align:left">Kernel 8（Extra-Col = 5）</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td style="text-align:left"><code>Bs</code> 共享内存占用</td>
+<td style="text-align:left"><code>1024</code> floats（4.00 KB）</td>
+<td style="text-align:left"><code>1024</code> floats（4.00 KB）</td>
+<td style="text-align:left"><code>1064</code> floats（4.16 KB）</td>
+</tr>
+<tr>
+<td style="text-align:left"><code>As</code> 写 SMEM（GMEM → SMEM 转置）</td>
+<td style="text-align:left">4 条标量 <code>STS</code>（2-way）</td>
+<td style="text-align:left">4 条标量 <code>STS</code>（2-way）</td>
+<td style="text-align:left">4 条标量 <code>STS</code>（2-way）</td>
+</tr>
+<tr>
+<td style="text-align:left"><code>Bs</code> 写 SMEM（GMEM → SMEM）</td>
+<td style="text-align:left"><strong>1 条 <code>STS.128</code>（0-way）</strong></td>
+<td style="text-align:left">4 条标量 <code>STS</code>（2-way）+ 重排算术</td>
+<td style="text-align:left">4 条标量 <code>STS</code>（<strong>4-way</strong>）</td>
+</tr>
+<tr>
+<td style="text-align:left"><code>As</code> 读 SMEM（8 步 <code>dotIdx</code> 合计）</td>
+<td style="text-align:left">16 条 <code>LDS.128</code>（0-way）</td>
+<td style="text-align:left">16 条 <code>LDS.128</code>（0-way）</td>
+<td style="text-align:left">16 条 <code>LDS.128</code>（0-way）</td>
+</tr>
+<tr>
+<td style="text-align:left"><code>Bs</code> 读 SMEM（8 步 <code>dotIdx</code> 合计）</td>
+<td style="text-align:left"><strong>16 条 <code>LDS.128</code>（2-way）</strong></td>
+<td style="text-align:left">64 条标量 <code>LDS</code>（0-way）</td>
+<td style="text-align:left"><strong>44 条混合指令</strong>（4 <code>LDS.128</code> + 8 <code>LDS.64</code> + 32 <code>LDS</code>）</td>
+</tr>
+<tr>
+<td style="text-align:left"><strong>总 SMEM 访存指令数（<code>LDS</code> + <code>STS</code>）</strong></td>
+<td style="text-align:left"><strong>37 条</strong></td>
+<td style="text-align:left">88 条（<strong>2.38×</strong>）</td>
+<td style="text-align:left"><strong>68 条</strong>（<strong>1.84×</strong>，比 K7 少 20 条）</td>
+</tr>
+<tr>
+<td style="text-align:left">外积计算指令数（<code>FFMA</code>）</td>
+<td style="text-align:left">512 条</td>
+<td style="text-align:left">512 条</td>
+<td style="text-align:left">512 条</td>
+</tr>
+<tr>
+<td style="text-align:left"><strong><code>FFMA</code> / SMEM 指令比</strong></td>
+<td style="text-align:left"><strong>13.84 : 1</strong></td>
+<td style="text-align:left">5.82 : 1</td>
+<td style="text-align:left"><strong>7.53 : 1</strong></td>
+</tr>
+<tr>
+<td style="text-align:left"><code>Bs</code> 读 SMEM 有效带宽与 Bank 周期下界（读 4,096 B 互异数据）</td>
+<td style="text-align:left">64 B/cycle → <strong>64 周期</strong></td>
+<td style="text-align:left">64 B/cycle → <strong>64 周期</strong></td>
+<td style="text-align:left">均值 <strong>23.3 B/cycle</strong> → <strong>176 周期</strong></td>
+</tr>
+<tr>
+<td style="text-align:left">A6000 实测性能（$4096^2$ FP32）</td>
+<td style="text-align:left"><strong>18,237.3 GFLOP/s（78.4%）</strong></td>
+<td style="text-align:left">16,213.4 GFLOP/s（69.7%）</td>
+<td style="text-align:left"><strong>16,459.2 GFLOP/s（70.8%）</strong></td>
+</tr>
+</tbody>
+</table></div>
+<h3 id="3-双层-roofline-与微架构诊断为何冲突更重的-k8-反而略快于-k7">3. 双层 Roofline 与微架构诊断：为何冲突更重的 K8 反而略快于 K7？</h3>
+<p>借助 RTX A6000（GA102）的双层 Roofline 模型，可以同时回答两个关键问题：</p>
+<ol>
+<li>
+<p><strong>为什么 Kernel 8 比 Kernel 6 慢了 9.7%（-1,778.1 GFLOP/s）？</strong></p>
+<ul>
+<li><strong>GMEM 层 Roofline（三者完全相同）</strong>：单个 Block Tile 计算 $2 \times 128 \times 128 \times 8 = 262{,}144\text{ FLOPs}$，从 GMEM 加载 $(128 \times 8 + 8 \times 128) \times 4 = 8{,}192\text{ B}$，Tile 级算术强度为 $32.0\text{ FLOP/B}$；在 $4096^3$ 规模下经 L2 Cache 复用后整卡算术强度高达 $682.7\text{ FLOP/B}$，远超 A6000 的 GMEM 拐点（$30{,}000\text{ GFLOP/s} \div 768\text{ GB/s} \approx 39.1\text{ FLOP/B}$），因此 GMEM 并非差异来源。</li>
+<li><strong>SMEM 层 Roofline（结构性翻转）</strong>：GA102 单 SM 具备 128 个 FP32 CUDA Core，理论峰值算力为 $256\text{ FLOP/cycle/SM}$；SMEM Crossbar 理论峰值带宽为 $128\text{ B/cycle/SM}$，对应 SMEM Roofline 拐点为 $2.0\text{ FLOP/B}$。</li>
+<li>单个 Warp 在 1 轮 K-Tile（$BK = 8$）中执行 $32 \times 64 \times 8 \times 2 = 32{,}768\text{ FLOPs}$，在单 SM 峰值下对应 <strong>$32{,}768 / 256 = 128$ 个计算周期</strong>。</li>
+<li>在 Kernel 6 中，<code>Bs</code> 8 步读取的互异字节数为 $8 \times 512 = 4{,}096\text{ B}$，以 64 B/cycle 只需 <strong>64 个 Bank 周期</strong>，加上 <code>As</code> 读写与 <code>Bs</code> 写入总计约 92 个 Bank 周期，低于 128 个计算周期，尚有充足隐藏空间。</li>
+<li>而在 Kernel 8 中，<code>Bs</code> 8 步读取的 Bank 周期下界暴增至：
+\[T_{\text{Bs, read}} = \underbrace{2 \times \frac{512}{64}}_{\text{dotIdx}=0,4} + \underbrace{2 \times \frac{512}{32}}_{\text{dotIdx}=2,6} + \underbrace{4 \times \frac{512}{16}}_{\text{dotIdx}=1,3,5,7} = 16 + 32 + 128 = 176\text{ cycles}\]
+平均有效读带宽仅 $4{,}096 / 176 \approx 23.3\text{ B/cycle}$！再计入 <code>Bs</code> 写入的 16 个 Bank 周期与 <code>As</code> 读写的 24 个周期，每轮 K-Tile 的 SMEM Bank 周期下界高达 <strong>216 周期</strong>，<strong>直接反超了 128 个 FP32 计算周期</strong>！与此同时，SMEM 访存指令数从 37 条攀升至 68 条（+83.8%），使 Kernel 8 陷入 <strong>SMEM Crossbar 串行化 + MIO 队列节流</strong>的双重瓶颈。</li>
+</ul>
+</li>
+<li>
+<p><strong>为什么 Bank 冲突更严重的 Kernel 8（<code>16,459.2 GFLOP/s</code>），实测反而略快于 0 读冲突的 Kernel 7（<code>16,213.4 GFLOP/s</code>）？</strong></p>
+<ul>
+<li>这恰恰印证了 Ampere SM 上 <strong>MIO 指令队列容量与 Warp Scheduler 指令发射槽位</strong>的决定性权重：</li>
+<li>Kernel 7 每轮 K-Tile 需要向 MIO 队列塞入 <strong>88 条</strong>共享内存指令，且在 <code>Bs</code> 写入端附带密集的 <code>innerColB % 2</code>、<code>innerColB / 2</code> 位移/乘加地址计算，将 <code>FFMA / SMEM</code> 指令比压低到 <code>5.82 : 1</code>，导致严重的 <code>Stall MIO Throttle</code> 与指令发射拥堵；</li>
+<li>Kernel 8 凭借在 <code>dotIdx = 0, 4</code> 保住 <code>LDS.128</code>、在 <code>dotIdx = 2, 6</code> 保住 <code>LDS.64</code>，将每轮 K-Tile 的 SMEM 指令总数削减了 <strong>20 条（-22.7%，降至 68 条）</strong>，把 <code>FFMA / SMEM</code> 指令比拉回 <code>7.53 : 1</code>，且读写地址计算仅需线性常数步长，无需非线性重排算术。MIO 发射压力的缓解足以抵消更重的 Bank 串行化惩罚，最终让 Kernel 8 以 <code>+245.8 GFLOP/s</code> 的微弱优势领先于 Kernel 7。</li>
+</ul>
+</li>
+</ol>
+<hr>
+<h2 id="配套实验脚本scriptsbankcalcpybank-conflict-离线模拟器">配套实验脚本：<code>scripts/bank_calc.py</code>（Bank Conflict 离线模拟器）</h2>
+<p>上游仓库在 <code>scripts/bank_calc.py</code> 中保留了 Simon Boehm 构思列填充方案时编写的 Python 离线模拟脚本，用于对比行跨度 32（无填充）与行跨度 33（+1 列填充）下单个 32 线程 Warp 的 Bank 分布与最大冲突路数。</p>
+<h3 id="1-完整源码scriptsbankcalcpy">1. 完整源码：<code>scripts/bank_calc.py</code></h3>
+<p>以下为上游仓库中 <code>scripts/bank_calc.py</code> 的全部 33 行原始代码（逐字保留）：</p>
 <pre><code class="hljs language-python">banks_naive = <span class="hljs-keyword">lambda</span> r, c: (r * <span class="hljs-number">32</span> + c) % <span class="hljs-number">32</span>
 banks_one_extra = <span class="hljs-keyword">lambda</span> r, c: (r * <span class="hljs-number">33</span> + c) % <span class="hljs-number">32</span>
 
@@ -238,96 +720,103 @@ printBankConflicts(banks_naive, <span class="hljs-number">32</span>)
 <span class="hljs-built_in">print</span>(<span class="hljs-string">&quot;\n---EXTRA COL---&quot;</span>)
 printBankConflicts(banks_one_extra, <span class="hljs-number">33</span>)
 </code></pre>
-<h3 id="脚本机制解析与细节勘误">脚本机制解析与细节勘误</h3>
+<h3 id="2-脚本数学模型精确输出与源码笔误勘正">2. 脚本数学模型、精确输出与源码笔误勘正</h3>
 <ol>
 <li>
-<p><strong>脚本的建模对象（跨行访存场景）</strong></p>
+<p><strong>脚本中的线程到二维坐标映射（跨行访存模型）</strong>：</p>
 <ul>
-<li>脚本假设一个 32 线程的 Warp（<code>i = 0..31</code>）按如下方式映射到二维坐标 <code>(row, col)</code>：
-\[\text{row} = \left\lfloor \frac{8i}{16} \right\rfloor = \left\lfloor \frac{i}{2} \right\rfloor \in [0, 15], \qquad \text{col} = (8i) \bmod 16 \in \{0, 8\}\]</li>
-<li>也就是说，32 个线程分布在了 <strong>16 个不同的行</strong>（每行 2 个线程，分别在列 0 和列 8）。</li>
-<li><strong><code>banks_naive</code>（行跨度 32）</strong>：由于 $(32r + c) \bmod 32 = c \bmod 32$，16 个偶数线程全部撞在 <strong>Bank 0</strong>，16 个奇数线程全部撞在 <strong>Bank 8</strong>——结果为 <strong>16-way Bank Conflict</strong>，仅利用 <code>2/32</code> 个 Bank。</li>
-<li><strong><code>banks_one_extra</code>（行跨度 33，+1 Padding）</strong>：由于 $(33r + c) \bmod 32 = (r + c) \bmod 32$，偶数线程分布到 Bank <code>0..15</code>，奇数线程分布到 Bank <code>8..23</code>；仅 Bank <code>8..15</code> 重叠 2 次——冲突从 <strong>16-way 骤降至 2-way</strong>，活跃 Bank 数从 <code>2/32</code> 跃升至 <strong><code>24/32</code></strong>。</li>
+<li>脚本遍历 Warp 内的 32 个线程 <code>i = 0..31</code>，设 <code>ITEMS_PER_WARP = 8</code>，并在外层仅检查 <code>c = 0</code>（<code>range(1)</code>），计算每个线程访问的 <code>(row, col)</code>：
+\[\text{row}(i) = \left\lfloor \frac{8i}{16} \right\rfloor = \left\lfloor \frac{i}{2} \right\rfloor \in [0, 15], \qquad \text{col}(i) = (8i) \bmod 16 = \begin{cases} 0, & i\text{ 为偶数} \\ 8, & i\text{ 为奇数} \end{cases}\]</li>
+<li>这对应 <strong>32 个线程横跨 16 个不同行</strong>，每行仅有 2 个线程，分别读取该行的第 0 列与第 8 列。</li>
 </ul>
 </li>
 <li>
-<p><strong>上游草稿脚本中的一处小笔误</strong></p>
+<p><strong>两种行跨度的精确统计结果</strong>：</p>
 <ul>
-<li>注意第 7 行函数定义为单参数 <code>def printBankConflicts(bank_fun):</code>，而第 31、34 行调用时传入了两个参数 <code>printBankConflicts(banks_naive, 32)</code> 和 <code>printBankConflicts(banks_one_extra, 33)</code>。直接运行会抛出 <code>TypeError: printBankConflicts() takes 1 positional argument but 2 were given</code>；去掉多余的第二个实参即可运行并得到上述精确统计。这也印证了它是作者在工作日志开发过程中快速验证想法的草稿工具。</li>
+<li><strong><code>banks_naive</code>（行跨度 32，无填充）</strong>：$(32r + c) \bmod 32 = c \bmod 32$，与行号 $r$ 完全无关。16 个偶数线程全部命中 <strong>Bank 0</strong>，16 个奇数线程全部命中 <strong>Bank 8</strong>，统计输出为：
+<code>Bank conflicts (Step 0): 16, banks accessed: 2/32</code>（<strong>16-way 冲突</strong>，仅利用 2/32 个 Bank）。</li>
+<li><strong><code>banks_one_extra</code>（行跨度 33，+1 列填充）</strong>：$(33r + c) \bmod 32 = (r + c) \bmod 32$。16 个偶数线程（$c = 0$）依次落入 Bank <code>0..15</code>，16 个奇数线程（$c = 8$）依次落入 Bank <code>8..23</code>；其中 Bank <code>0..7</code> 与 <code>16..23</code> 各被访问 1 次，仅 Bank <code>8..15</code> 重叠 2 次，统计输出为：
+<code>Bank conflicts (Step 0): 2, banks accessed: 24/32</code>（冲突从 <strong>16-way 骤降至 2-way</strong>，活跃 Bank 数从 <code>2/32</code> 跃升至 <strong><code>24/32</code></strong>）。</li>
+<li>若将脚本中的填充列数改为 Kernel 8 所用的 <code>+5</code>（即 <code>lambda r, c: (r * 37 + c) % 32</code>），由于 $\gcd(5, 32) = 1$ 且 $5 \times 13 \equiv 1 \pmod{32}$，同余方程 $5(r_1 - r_2) \equiv 8 \pmod{32}$ 在 $r_1, r_2 \in [0, 15]$ 上同样恰有 8 组解（$r_1 - r_2 = 8$），因此统计结果同样是 <strong>2-way 冲突、24/32 个 Bank 活跃</strong>。</li>
 </ul>
 </li>
 <li>
-<p><strong>脚本模型与 Kernel 8 实际访存的关键偏差</strong></p>
+<p><strong>上游草稿脚本中的一处函数签名笔误</strong>：</p>
 <ul>
-<li><code>bank_calc.py</code> 验证的是<strong>多行同列访问（<code>row</code> 随线程编号变化）</strong>时 <code>+1</code> 列填充的收益；而在 Kernel 8 的内层循环中，一个 Warp 内的所有线程访问的是 <code>Bs</code> 的<strong>同一行 <code>dotIdx</code></strong>（<code>row</code> 不变，变化的是列号 <code>threadCol * 8</code>），因此把脚本中的列填充结论直接套用到 <code>Bs</code> 上并未奏效，反而因破坏 128-bit 对齐付出了更高代价。</li>
+<li>注意第 7 行定义为单参数函数 <code>def printBankConflicts(bank_fun):</code>，而第 30 行与第 33 行调用时多传入了行宽参数 <code>printBankConflicts(banks_naive, 32)</code> 与 <code>printBankConflicts(banks_one_extra, 33)</code>。直接执行会抛出：<pre><code class="hljs language-text">TypeError: printBankConflicts() takes 1 positional argument but 2 were given
+</code></pre>
+</li>
+<li>删除调用处多余的第二个实参（改为 <code>printBankConflicts(banks_naive)</code> 与 <code>printBankConflicts(banks_one_extra)</code>）即可正常运行并复现上述统计结果。这也直观印证了该脚本是作者在实验迭代过程中随手编写的验证草稿。</li>
 </ul>
 </li>
 </ol>
-<hr>
-<h2 id="总结对比kernel-6-vs-kernel-7-vs-kernel-8">总结对比：Kernel 6 vs Kernel 7 vs Kernel 8</h2>
+<h3 id="3-离线脚本与-kernel-8-真实访存的本质错位">3. 离线脚本与 Kernel 8 真实访存的本质错位</h3>
+<p>对照 <code>bank_calc.py</code> 与 <code>8_kernel_bank_extra_col.cuh</code>，可以一针见血地定位此次实验失利的认知根源：</p>
 <div class="table-wrap"><table>
 <thead>
 <tr>
-<th style="text-align:left">对比维度（$BM=BN=128, BK=TM=TN=8$）</th>
-<th style="text-align:left">Kernel 6（Vectorize）</th>
-<th style="text-align:left">Kernel 7（Linearize）</th>
-<th style="text-align:left">Kernel 8（Extra-Col = 5）</th>
+<th style="text-align:left">对比维度</th>
+<th style="text-align:left"><code>scripts/bank_calc.py</code> 模拟场景</th>
+<th style="text-align:left"><code>8_kernel_bank_extra_col.cuh</code> 真实 <code>Bs</code> 读取</th>
 </tr>
 </thead>
 <tbody>
 <tr>
-<td style="text-align:left"><code>Bs</code> 共享内存大小</td>
-<td style="text-align:left">$8 \times 128 = 1024$ floats（4 KB）</td>
-<td style="text-align:left">$8 \times 128 = 1024$ floats（4 KB）</td>
-<td style="text-align:left">$8 \times 133 = 1064$ floats（4.16 KB）</td>
+<td style="text-align:left">同一 Warp 内线程的<strong>行号</strong>变化</td>
+<td style="text-align:left"><code>row = i // 2</code> 随线程号遍取 <code>0..15</code>（<strong>跨行访问</strong>）</td>
+<td style="text-align:left">全 Warp 共享同一个 <code>dotIdx</code>（<strong>单行访问</strong>）</td>
 </tr>
 <tr>
-<td style="text-align:left"><code>Bs</code> 写入指令（GMEM $\to$ SMEM）</td>
-<td style="text-align:left"><strong>1 条 <code>STS.128</code></strong></td>
-<td style="text-align:left">4 条标量 <code>STS</code> + 位/乘除算术</td>
-<td style="text-align:left">4 条标量 <code>STS</code></td>
+<td style="text-align:left">同一 Warp 内线程的<strong>列号</strong>变化</td>
+<td style="text-align:left">仅取 <code>{0, 8}</code> 两列</td>
+<td style="text-align:left"><code>threadCol * 8 + i</code> 按步长 8 横跨全行 128 列</td>
 </tr>
 <tr>
-<td style="text-align:left"><code>Bs</code> 写入 Bank Conflict</td>
-<td style="text-align:left"><strong>0-way（无冲突）</strong></td>
-<td style="text-align:left">2-way（奇偶 Lane 碰撞）</td>
-<td style="text-align:left"><strong>4-way</strong>（stride=4 标量写）</td>
+<td style="text-align:left">行尾增加 <code>extraCols</code> 的数学效应</td>
+<td style="text-align:left">给不同行引入不同偏移 <code>(r * extraCols) mod 32</code>，<strong>有效打散冲突</strong></td>
+<td style="text-align:left">给全 Warp 加上相同常数 <code>(dotIdx * extraCols) mod 32</code>，<strong>零打散效果</strong></td>
 </tr>
 <tr>
-<td style="text-align:left"><code>Bs</code> 读取指令（每 <code>dotIdx</code> 步）</td>
-<td style="text-align:left"><strong>2 条 <code>LDS.128</code></strong></td>
-<td style="text-align:left">8 条标量 <code>LDS</code></td>
-<td style="text-align:left">混合（<code>0,4</code> 为 <code>LDS.128</code>；<code>2,6</code> 为 <code>LDS.64</code>；奇数步为 8 条 <code>LDS</code>）</td>
-</tr>
-<tr>
-<td style="text-align:left"><code>Bs</code> 读取 Bank Conflict</td>
-<td style="text-align:left">2-way（16/32 Bank 活跃）</td>
-<td style="text-align:left"><strong>0-way</strong>（仍仅 16/32 Bank 活跃）</td>
-<td style="text-align:left">未消除（2-way / 4-way 依然存在）</td>
-</tr>
-<tr>
-<td style="text-align:left"><code>As</code> 读写行为</td>
-<td style="text-align:left">2-way 写冲突 / 0 冲突 <code>LDS.128</code> 读</td>
-<td style="text-align:left">与 K6 相同</td>
-<td style="text-align:left">与 K6 相同</td>
-</tr>
-<tr>
-<td style="text-align:left">A6000 实测性能（$4096^2$）</td>
-<td style="text-align:left"><strong>18,237.3 GFLOP/s（78.4%）</strong></td>
-<td style="text-align:left">16,213.4 GFLOP/s（69.7%）</td>
-<td style="text-align:left">16,459.2 GFLOP/s（70.8%）</td>
+<td style="text-align:left">16 字节向量对齐约束</td>
+<td style="text-align:left">脚本按 32-bit 标量模型计算，未建模 <code>LDS.128</code> / <code>STS.128</code> 对齐</td>
+<td style="text-align:left">真实内核高度依赖 16B 对齐；<code>extraCols = 5</code> 摧毁 <code>STS.128</code> 与 6/8 步 <code>LDS.128</code></td>
 </tr>
 </tbody>
 </table></div>
-<p>这一对照实验为后续优化指明了清晰方向：<strong>不要为了消灭单个 Profiler 警告而牺牲 128-bit 向量化指令与 MIO 发射效率。</strong> 真正既能维持 <code>LDS.128</code> / <code>STS.128</code> 又能提升计算访存比的路线，是 <strong>Part 9：超参数自动调优（Kernel 9）</strong> 以及 <strong>Part 10：Warptiling（Kernel 10）</strong>。</p>
+<p>简言之，<strong><code>bank_calc.py</code> 验证成功的是“跨行同列访存”场景，而 Kernel 8 把该结论直接套用到了“同行跨步访存 + 128-bit 向量化”场景</strong>，最终两头落空。</p>
+<hr>
+<h2 id="工程结论padding-的适用边界与现代替代路径">工程结论：Padding 的适用边界与现代替代路径</h2>
+<p>综合 Kernel 6、Kernel 7 与 Kernel 8 的完整对照实验，可以沉淀出三条在 CUDA 高性能算子开发中反复成立的硬准则：</p>
+<ol>
+<li><strong>行尾 Padding（Extra-Col）只对跨行访存有效，且与 <code>float4</code> 向量化存在天然张力</strong>：
+<ul>
+<li>在共享内存矩阵转置（列读行写）等<strong>跨行访问</strong>场景中，经典 <code>+1</code>（标量）或 <code>+4</code>（向量化，以 16 字节为单位错开，在行宽为 128 字节整数倍时需配合布局重构）填充能够立竿见影地消除 32-way / 16-way 冲突；</li>
+<li>但在<strong>同行步长读取</strong>场景中，行尾填充属于恒等平移，对冲突零作用；若填充列数不是 4 的倍数（如 <code>extraCols = 5</code>），更会直接击穿 <code>LDS.128</code> / <code>STS.128</code> 对齐前提。</li>
+</ul>
+</li>
+<li><strong>不要为消除单个 Profiler 告警而牺牲 128-bit 向量指令</strong>：
+<ul>
+<li>Kernel 7 与 Kernel 8 从两个不同方向验证了同一规律：在 Ampere 及更新架构中，保住 <code>LDS.128</code> / <code>STS.128</code> 以维持高 <code>FFMA / SMEM</code> 指令比、避免 MIO 队列节流，优先级远高于盲目消灭 2-way Bank Conflict。</li>
+</ul>
+</li>
+<li><strong>兼得 128-bit 向量化与 0-way 冲突的现代方案</strong>：
+<ul>
+<li>在本项目的下一阶段演进中，<a href="../k9-autotuning/">Kernel 9（自动调优）</a> 与 <a href="../k10-warptiling/">Kernel 10（Warptiling）</a> 果断放弃了对 <code>Bs</code> 的标量重排与非对齐填充，保留完整的 128-bit 向量化访存，转而通过扩大分块维度、搜索最优寄存器/SMEM 配比与引入 Warp 级分块将算力推升至 <code>21,779.3 GFLOP/s</code>（93.7% cuBLAS）；</li>
+<li>而在工业级 GEMM 库（如 CUTLASS / CuTe）中，若需彻底消灭 <code>LDS.128</code> 残余冲突，则会在 <strong>16 字节（<code>float4</code>）原子粒度</strong>上施加 <strong>XOR Swizzle（异或交错地址映射）</strong>——每 4 个连续 <code>float</code> 内部保持 16 字节严格对齐，仅通过高位地址异或置换不同 <code>float4</code> 向量所在的 Bank 组，从而在不增加任何标量指令的前提下同时实现 <code>LDS.128</code> / <code>STS.128</code> 与 0-way Bank Conflict。</li>
+</ul>
+</li>
+</ol>
+<hr>
+<div class="next-section"><p>Kernel 7 与 Kernel 8 两条“硬消 Bank Conflict”的支线实验到此收官：二者均因牺牲 128-bit 向量化与 MIO 发射效率而落后于 Kernel 6。在下一章 <strong><a href="../k9-autotuning/">Part 9：Kernel 9 模板化参数与自动调优（Autotuning） →</a></strong> 中，我们将回归 Kernel 6 的向量化基线，通过全面模板参数化与自动化网格搜索，把实测算力从 <code>18,237.3 GFLOP/s</code> 一举拉升至 <strong><code>19,721.0 GFLOP/s</code>（84.8% cuBLAS）</strong>。</p>
+</div>
 </article>
-      
+      <section class="endnotes-section" id="footnotes"><h2>本节注释</h2><ol><li id="fn-1">原文出自 <code>siboehm.com/articles/22/CUDA-MMM</code> 的 Kernel 9 标题旁注（Sidenote 48）：“I skipped kernels 7 and 8, which I wrote while figuring out how to best eliminate shared memory bank conflicts. They eliminate the conflicts but were overall still slower, so I won’t cover them here.” <a class="fn-back" href="#fnref-1">↩ 返回正文</a></li></ol></section>
       <nav class="chapter-pager" aria-label="章节导航">
         <a class="pager-card prev" href="../k7-bank-conflicts/"><span class="pager-dir">← 上一章 (Part 7)</span><span class="pager-title">K7：Bank Conflict 线性化</span></a>
         <a class="pager-card next" href="../k9-autotuning/"><span class="pager-dir">下一章 (Part 9) →</span><span class="pager-title">K9：模板化自动调优</span></a>
       </nav>
     </main>
-    <aside class="toc-sidebar" aria-label="本页目录"><div class="toc-title">本页目录</div><ul class="toc-list"><li class="toc-h2"><a href="#kernel-88kernelbankextracolcuhextracols-列填充法">Kernel 8：8_kernel_bank_extra_col.cuh（extraCols 列填充法）</a></li><li class="toc-h3"><a href="#完整源码srckernels8kernelbankextracolcuh">完整源码：src/kernels/8_kernel_bank_extra_col.cuh</a></li><li class="toc-h3"><a href="#逐行源码解析与性能退化原因">逐行源码解析与性能退化原因</a></li><li class="toc-h2"><a href="#辅助脚本scriptsbankcalcpybank-conflict-离线计算脚本">辅助脚本：scripts/bank_calc.py（Bank Conflict 离线计算脚本）</a></li><li class="toc-h3"><a href="#完整源码scriptsbankcalcpy">完整源码：scripts/bank_calc.py</a></li><li class="toc-h3"><a href="#脚本机制解析与细节勘误">脚本机制解析与细节勘误</a></li><li class="toc-h2"><a href="#总结对比kernel-6-vs-kernel-7-vs-kernel-8">总结对比：Kernel 6 vs Kernel 7 vs Kernel 8</a></li></ul></aside>
+    <aside class="toc-sidebar" aria-label="本页目录"><div class="toc-title">本页目录</div><ul class="toc-list"><li class="toc-h2"><a href="#基准性能全景译自-readmemd">基准性能全景（译自 README.md）</a></li><li class="toc-h2"><a href="#完整源码与启动封装">完整源码与启动封装</a></li><li class="toc-h3"><a href="#1-内核完整源码srckernels8kernelbankextracolcuh">1. 内核完整源码：src/kernels/8_kernel_bank_extra_col.cuh</a></li><li class="toc-h3"><a href="#2-启动配置封装srcrunnercu第-265287-行">2. 启动配置封装：src/runner.cu（第 265–287 行）</a></li><li class="toc-h2"><a href="#逐行源码解析extracols-5-与-kernel-6-的精确差异">逐行源码解析：extraCols = 5 与 Kernel 6 的精确差异</a></li><li class="toc-h2"><a href="#共享内存-bank-冲突与-16-字节对齐双重失效证明">共享内存 Bank 冲突与 16 字节对齐双重失效证明</a></li><li class="toc-h3"><a href="#1-写入端b-bs第-5660-行丧失-sts128-并新引入-4-way-写冲突">1. 写入端（B → Bs，第 56–60 行）：丧失 STS.128 并新引入 4-way 写冲突</a></li><li class="toc-h3"><a href="#2-读取端bs-regn第-7375-行行尾填充对行内冲突恒等无效且加剧碰撞">2. 读取端（Bs → regN，第 73–75 行）：行尾填充对行内冲突恒等无效且加剧碰撞</a></li><li class="toc-h2"><a href="#ptx-sass-指令级分析mio-队列账本与-roofline-模型">PTX / SASS 指令级分析、MIO 队列账本与 Roofline 模型</a></li><li class="toc-h3"><a href="#1-展开循环后的-ptx-sass-指令形态对比">1. 展开循环后的 PTX / SASS 指令形态对比</a></li><li class="toc-h3"><a href="#2-每-warp-每-k-tilebk-8全量指令与-bank-周期账本">2. 每 Warp / 每 K-Tile（$BK = 8$）全量指令与 Bank 周期账本</a></li><li class="toc-h3"><a href="#3-双层-roofline-与微架构诊断为何冲突更重的-k8-反而略快于-k7">3. 双层 Roofline 与微架构诊断：为何冲突更重的 K8 反而略快于 K7？</a></li><li class="toc-h2"><a href="#配套实验脚本scriptsbankcalcpybank-conflict-离线模拟器">配套实验脚本：scripts/bank_calc.py（Bank Conflict 离线模拟器）</a></li><li class="toc-h3"><a href="#1-完整源码scriptsbankcalcpy">1. 完整源码：scripts/bank_calc.py</a></li><li class="toc-h3"><a href="#2-脚本数学模型精确输出与源码笔误勘正">2. 脚本数学模型、精确输出与源码笔误勘正</a></li><li class="toc-h3"><a href="#3-离线脚本与-kernel-8-真实访存的本质错位">3. 离线脚本与 Kernel 8 真实访存的本质错位</a></li><li class="toc-h2"><a href="#工程结论padding-的适用边界与现代替代路径">工程结论：Padding 的适用边界与现代替代路径</a></li></ul></aside>
   </div>
   <div class="lightbox" id="imgLightbox" hidden><img id="lightboxImg" src="" alt="" /></div>
   <script src="../assets/app.js"></script>

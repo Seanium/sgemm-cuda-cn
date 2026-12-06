@@ -63,225 +63,419 @@
           <a href="../../k12-double-buffering-async/">切换至完整译文版 →</a>
         </div>
       </header>
-      <article class="prose"><p>看清了 Kernel 11（Part 11）因“半块 Warp 闲置 + 三阶段串行屏障 + 寄存器并集膨胀”而性能回落 20.7% 的病根之后，<strong>Kernel 12（<code>12_kernel_double_buffering.cuh</code>）</strong> 用 <strong>Ampere <code>cp.async</code> 异步拷贝引擎 + 双 <code>cuda::barrier</code></strong> 给出了全块协同的两级流水线方案。本章将剖析 K12 的硬件通路跃迁与残留的三处短板，继而完整拆解 <strong>CUTLASS / cuBLAS 收割最后 6%（93.7% → 100%）的五把微架构手术刀</strong>，完成从 SIMT SGEMM 到 <strong>Tensor Core MMA / Hopper TMA + WGMMA / Blackwell TMEM</strong> 的全书闭环。</p>
-<h2 id="1-kernel-12-深潜ampere-cpasync-与双-cudabarrier-异步软件流水">1. Kernel 12 深潜：Ampere <code>cp.async</code> 与双 <code>cuda::barrier</code> 异步软件流水</h2>
-<p>看清了 Kernel 11 的病根后，改进方向一目了然：</p>
+      <article class="prose"><p><a href="../k11-double-buffering/">Kernel 11</a> 将线程块硬拆为“一半搬运、一半计算”，却因半块 Warp 闲置、三阶段串行屏障与寄存器并集膨胀，在 RTX A6000（$4096^3$ FP32）上反跌至 <strong>17,278.3 GFLOP/s</strong>（较 <a href="../k10-warptiling/">Kernel 10</a> 的 21,779.3 GFLOP/s 回落 20.7%）。仓库的收官内核 <strong>Kernel 12</strong>（<code>src/kernels/12_kernel_double_buffering.cuh</code>，<code>runSgemmDoubleBuffering2</code>）换用 Ampere 架构原生的硬件异步拷贝指令 <strong><code>cp.async</code></strong> 与双 <strong><code>cuda::barrier</code></strong>，实现了全块 100% Warp 协同的两级软件流水线。</p>
+<p>本章逐行推导 Kernel 12 的硬件数据通路、索引映射、SMEM 32-Bank 写冲突与双屏障状态机，解剖其仍未根除的三处微架构短板；继而完整拆解 <strong>CUTLASS / cuBLAS</strong> 收割最后 6.3%（93.7% → 100%）的五项微架构技术，并将整套分块与流水线范式自然延伸至 <strong>Ampere Tensor Core MMA → Hopper TMA + WGMMA → Blackwell TMEM</strong>。</p>
+<hr>
+<h2 id="1-硬件数据通路跃迁从-ldg-sts-到-cpasyncldgsts">1. 硬件数据通路跃迁：从 <code>LDG</code> + <code>STS</code> 到 <code>cp.async</code>（<code>LDGSTS</code>）</h2>
+<p>解决 Kernel 11 性能退化的必要条件只有两条：</p>
 <ol>
-<li><strong>绝不能把线程块硬拆成两半</strong>——所有 Warp 必须同时参与计算，保证每个调度器满负荷工作；</li>
-<li><strong>让硬件异步拷贝引擎代替 Warp 搬运数据</strong>——彻底省去 <code>GMEM -&gt; RF -&gt; SMEM</code> 的寄存器中转与同步等待。</li>
+<li><strong>保持全块计算并发</strong>：所有 Warp 必须全程参与 <code>FFMA</code>，保证 SM 全部 4 个 Warp Scheduler 处于满载；</li>
+<li><strong>卸载数据搬运通路</strong>：将数据从 GMEM 写入 SMEM 的过程交给硬件异步拷贝引擎，不再占用通用寄存器与 Warp 发射槽。</li>
 </ol>
-<p>这正是 <code>12_kernel_double_buffering.cuh</code>（<code>runSgemmDoubleBuffering2</code>）所采用的架构路线。</p>
-<h3 id="1-硬件数据通路跃升从-ldgsts-到-cpasyncldgsts">1. 硬件数据通路跃升：从 <code>LDG</code>+<code>STS</code> 到 <code>cp.async</code>（<code>LDGSTS</code>）</h3>
-<p>在 Ampere（<code>sm_80</code>/<code>sm_86</code>）之前，将全局内存搬入共享内存必须经过寄存器文件中转：</p>
-<pre><code class="hljs language-text">传统同步路径（K3–K11）：
+<p>在 Ampere（<code>sm_80</code> / <code>sm_86</code>）之前，全局显存到共享内存的搬运必须经过寄存器文件（RF）中转；Ampere 引入了异步拷贝指令 <code>cp.async</code>（SASS 中编译为 <code>LDGSTS</code>），在物理数据通路上切开了两条完全不同的路径：</p>
+<pre><code class="hljs language-text">同步中转路径（K3–K11）：
 GMEM ──▶ L2 ──▶ L1 ──▶ Register File (LDG.E.128) ──▶ Shared Memory (STS)
-                       ▲ 占用临时寄存器 + 消耗 RF 写/读端口带宽 + 阻塞后续计算发射
+                       ▲ 占用临时寄存器 + 消耗 RF 读写端口 + 停顿等待 LDG 返回
 
-Ampere 异步拷贝路径（K12, cp.async.cg / LDGSTS.E.BYPASS.128）：
-GMEM ──▶ L2 ──────────────────────────────────────▶ Shared Memory (直接写入！)
-              (完全绕过 L1 与 Register File，Warp 发射指令后立刻转去执行 FFMA！)
+Ampere 异步直通路径（K12，cp.async.cg / LDGSTS.E.BYPASS.128）：
+GMEM ──▶ L2 ──────────────────────────────────────▶ Shared Memory（异步直写）
+              ▲ 绕过 L1 与 Register File；Warp 发射指令后立即转入 FFMA 计算
 </code></pre>
-<p>Kernel 12 利用 CUDA C++ 标准库扩展 <code>&lt;cuda/barrier&gt;</code> 中的 <code>cuda::memcpy_async(..., barrier)</code>，在编译至 <code>sm_80+</code> 时将异步拷贝绑定到共享内存中的异步屏障对象（<code>mbarrier</code>），底层生成 PTX 指令 <code>cp.async</code> 与 <code>cp.async.mbarrier.arrive</code>。</p>
-<h3 id="2-全块协同的两级流水线状态机">2. 全块协同的两级流水线状态机</h3>
-<p>Kernel 12 默认配置为 <code>NUM_THREADS = 128</code>（4 Warps）、<code>BM = 128, BN = 128, BK = 16, WM = 64, WN = 64, WNITER = 4, WMITER = 1, TM = 8, TN = 4</code>：</p>
+<p>在 CUDA C++ 层面，Kernel 12 引入 <code>&lt;cuda/barrier&gt;</code> 头文件，声明位于共享内存的块级异步屏障 <code>cuda::barrier&lt;cuda::thread_scope::thread_scope_block&gt;</code>，并将 <code>cuda::memcpy_async(..., barrier)</code> 绑定至该屏障。在 <code>sm_80+</code> 架构下，NVCC 将其编译为：</p>
 <ul>
-<li>双缓冲共享内存降为 $2 \times (128 \times 16 + 16 \times 128) \times 4\text{ B} = \mathbf{32\text{ KB}}$（单 SM 100 KB 可容纳最多 3 个线程块）；</li>
-<li>128 线程单块寄存器需求约为 K11 的一半（~22K 寄存器/块），单 SM 最多可驻留 <strong>2–3 个线程块（8–12 Warps/SM）</strong>，彻底消除 K11 的调度器饥饿。</li>
+<li><code>cp.async.{ca|cg}.shared.global</code>：非阻塞发起异步拷贝事务；</li>
+<li><code>cp.async.mbarrier.arrive.b64</code>：将未完成的异步事务追踪计数自动挂接到硬件 <code>mbarrier</code> 对象上；</li>
+<li><code>barrier.arrive_and_wait()</code>：阻塞至本块所有 128 个线程到达且挂接的异步拷贝全部落盘至 SMEM。</li>
 </ul>
-<p>其主循环呈现出教科书级的 <strong>Prologue $\rightarrow$ Main Loop $\rightarrow$ Epilogue</strong> 流水形态：</p>
+<div class="intuition-box">
+<div class="box-label">微架构核心 · 为何绕过 Register File 是双缓冲成败的分水岭</div>
+<p>同步路径下，即使编译器提前发射下一轮的 <code>LDG.E.128</code>，加载回来的数据仍需占据 16–32 个临时寄存器，直接挤压累加器与驻留 Block 数；且一旦后续 <code>STS</code> 指令读取这些寄存器，Warp 就会触发 <code>Stall Long Scoreboard</code> 被迫挂起。<code>cp.async</code> 将拷贝状态机下沉至 LSU/MIO 硬件队列，Warp 仅需发射地址计算与一条异步拷贝指令即可立即继续发射 <code>FFMA</code>，既<strong>零临时寄存器开销</strong>，又彻底解耦了指令发射与数据返回时间。</p>
+</div>
+<hr>
+<h2 id="2-kernel-12-几何配置资源账本与算术强度推导">2. Kernel 12 几何配置、资源账本与算术强度推导</h2>
+<p><code>src/runner.cu</code>（第 453–502 行）为 Kernel 12 配置了与 Kernel 10（RTX A6000 最优配置）完全一致的三级分块几何参数，并在编译期通过 10 条 <code>static_assert</code> 强制消除尾行分支与量化碎片：</p>
 <div class="table-wrap"><table>
 <thead>
 <tr>
-<th style="text-align:left">流水阶段</th>
-<th style="text-align:left">前台槽位（<code>offset</code>，绑定 <code>frontBarrierPtr</code>）</th>
-<th style="text-align:left">后台槽位（<code>1 - offset</code>，绑定 <code>backBarrierPtr</code>）</th>
-<th style="text-align:left">同步动作与硬件并行度</th>
+<th style="text-align:left">参数类别</th>
+<th style="text-align:left">模板参数与取值</th>
+<th style="text-align:left">推导量与硬件含义</th>
 </tr>
 </thead>
 <tbody>
 <tr>
-<td style="text-align:left"><strong>Prologue</strong></td>
-<td style="text-align:left">全体 128 线程异步发起 <code>Tile 0</code> 拷贝</td>
-<td style="text-align:left">空闲</td>
-<td style="text-align:left">非阻塞发射 <code>cp.async</code>，立刻进入循环</td>
+<td style="text-align:left"><strong>Block 规模</strong></td>
+<td style="text-align:left"><code>NUM_THREADS = 128</code>（4 Warps）</td>
+<td style="text-align:left">恰好对应 GA102 单 SM 的 4 个 Warp Scheduler（每块每调度器 1 Warp）</td>
 </tr>
 <tr>
-<td style="text-align:left"><strong>Main Loop</strong>（<code>bkIdx</code>）</td>
-<td style="text-align:left">1. 等待 <code>frontBarrier.arrive_and_wait()</code><br>2. <strong>100% 线程</strong>执行 <code>processFromSmem(offset)</code></td>
-<td style="text-align:left">在等待与计算之前，<strong>先异步发起 <code>Tile k+1</code> 拷贝</strong>，与前台计算<strong>完全并行</strong></td>
-<td style="text-align:left">循环末尾翻转 <code>offset</code>、交换双屏障指针，并执行 <code>__syncthreads()</code> 保护旧槽位不被下轮覆写</td>
+<td style="text-align:left"><strong>Block Tile</strong></td>
+<td style="text-align:left"><code>BM = 128</code>, <code>BN = 128</code>, <code>BK = 16</code></td>
+<td style="text-align:left">单块计算 $128 \times 128$ 输出，每次沿 $K$ 步进 16</td>
 </tr>
 <tr>
-<td style="text-align:left"><strong>Epilogue</strong></td>
-<td style="text-align:left">等待 <code>frontBarrier.arrive_and_wait()</code>，计算最后一个 <code>Tile (K/BK - 1)</code></td>
-<td style="text-align:left">无新加载</td>
-<td style="text-align:left">随后向量化写回矩阵 <code>C</code></td>
+<td style="text-align:left"><strong>Warp Tile</strong></td>
+<td style="text-align:left"><code>WM = 64</code>, <code>WN = 64</code></td>
+<td style="text-align:left">Block 内呈 $2 \times 2$ Warp 网格，每 Warp 负责 $64 \times 64$</td>
+</tr>
+<tr>
+<td style="text-align:left"><strong>Warp Subtile</strong></td>
+<td style="text-align:left"><code>WNITER = 4</code> $\implies$ <code>WMITER = 1</code></td>
+<td style="text-align:left">$W_{\text{SUBM}} = 64 / 1 = 64$，$W_{\text{SUBN}} = 64 / 4 = 16$（注：源码 L128–L129 的注释 <code>64/2=32</code>、<code>32/2=16</code> 为从旧版遗留的过时注释）</td>
+</tr>
+<tr>
+<td style="text-align:left"><strong>Thread Tile</strong></td>
+<td style="text-align:left"><code>TM = 8</code>, <code>TN = 4</code></td>
+<td style="text-align:left">子块内 32 线程呈 $8 \times 4$ 排布；每线程跨 4 次迭代共维护 $8 \times 16 = 128$ 个累加器</td>
 </tr>
 </tbody>
 </table></div>
-<h3 id="3-kernel-12-尚未根除的三处微架构短板">3. Kernel 12 尚未根除的三处微架构短板</h3>
-<p>虽然 Kernel 12 在流水线拓扑上远胜 Kernel 11，但逐行审视其源码，仍有三处关键瓶颈阻止它直接追平甚至超越 cuBLAS：</p>
+<h3 id="21-双缓冲-smem-与寄存器占用率rtx-a6000-ga102">2.1 双缓冲 SMEM 与寄存器占用率（RTX A6000, GA102）</h3>
+<p>对照 GA102（CC 8.6）单 SM 硬件配额（65,536 个 32-bit 寄存器、最高 100 KB 共享内存、48 Warps / 1,536 线程上限），展开 Kernel 12 的驻留块数计算：</p>
+<div class="formula-card">
+<div class="box-label">资源方程 · Kernel 12 单 SM 驻留块数与算术强度</div>
 <ol>
-<li><strong>短板一（最致命）：矩阵 A 实时转置破坏了 16B 向量化 <code>cp.async</code></strong>
-<ul>
-<li>在 <code>loadFromGmem</code> 中，矩阵 B 按行连续拷贝，使用 <code>cuda::aligned_size_t&lt;sizeof(float4)&gt;(sizeof(float4))</code>（16 字节），硬件触发最优路径 <strong><code>cp.async.cg.shared.global</code>（128-bit，绕过 L1）</strong>。</li>
-<li>但矩阵 A 因为要转置写入 <code>As</code>，原本相邻的 4 个 <code>float</code> 落在了 <code>As</code> 中跨度为 <code>BM</code> 的 4 个离散地址，被迫拆成 <strong>4 次 4 字节（<code>sizeof(float)</code>）标量 <code>cuda::memcpy_async</code></strong>！</li>
-<li>在 Ampere 架构上，<strong><code>cp.async.cg</code>（L1 旁路模式）严格要求 16 字节粒度</strong>；4 字节传输只能降级为 <code>cp.async.ca</code>（强行经过 L1 缓存），使矩阵 A 的异步加载指令条数膨胀 <strong>4 倍</strong>，大幅增加 LSU/MIO 发射队列压力。</li>
-</ul>
+<li>
+<p><strong>双缓冲共享内存容量</strong>：
+\[\text{SMEM}_{\text{block}} = 2 \times (B_M B_K + B_K B_N) \times 4\text{ B} + 2 \times 8\text{ B} = 2 \times (128 \times 16 + 16 \times 128) \times 4\text{ B} + 16\text{ B} \approx \mathbf{32\text{ KB}}\]
+未超出默认 48 KB 静态共享内存单块上限；在 GA102 单 SM 64 KB / 100 KB 共享内存切分下，SMEM 维度允许驻留 $\lfloor 100 / 32 \rfloor = \mathbf{3}$ 个 Block/SM（远优于 K11 的 48 KB）。</p>
 </li>
-<li><strong>短板二：每轮迭代同时承担 <code>mbarrier</code> 与 <code>__syncthreads()</code> 双重同步</strong>
-<ul>
-<li>每次 <code>BK</code> 迭代既执行了 <code>(*frontBarrierPtr).arrive_and_wait()</code>，又在循环尾部执行了 <code>__syncthreads()</code>。而在 CUTLASS 中，使用更轻量的 <strong>3–4 级环形缓冲（Multi-Stage Pipeline）</strong> 配合 <code>cp.async.commit_group</code> + <code>cp.async.wait_group &lt;N&gt;</code>，整个循环只需 <strong>1 次 <code>__syncthreads()</code></strong> 即可同时保证消费同步与槽位复用安全。</li>
-</ul>
+<li>
+<p><strong>单线程寄存器需求与块级寄存器预算</strong>：
+\[\text{Regs}_{\text{arrays}} = \underbrace{W_{\text{MITER}} T_M \cdot W_{\text{NITER}} T_N}_{\text{threadResults} = 128} + \underbrace{W_{\text{MITER}} T_M}_{\text{regM} = 8} + \underbrace{W_{\text{NITER}} T_N}_{\text{regN} = 16} = 152\]
+计入指针、双屏障指针与循环索引约 32–56 个寄存器，单线程总量约 <strong>184–208 个寄存器</strong>（无 Local Memory 溢出，且无 <code>float4</code> 同步加载中转寄存器）。按 128 线程/块核算：
+\[\text{Regs}_{\text{block}} \approx 128 \times 208 = 26{,}624 \implies \left\lfloor \frac{65{,}536}{26{,}624} \right\rfloor = \mathbf{2\text{ Blocks/SM}} \quad (\text{8 Warps/SM，每调度器 2 Warps})\]
+若寄存器压至 $\le 168$ 个/线程，可进一步达到 3 Blocks/SM（12 Warps/SM）。对比 K11（256 线程 × ~180 寄存器 = 46,080 $\implies$ 锁死 1 Block/SM 且半数闲置），K12 彻底消除了调度器饥饿。</p>
 </li>
-<li><strong>短板三：缺少第二级（SMEM $\rightarrow$ Register File）寄存器双缓冲</strong>
-<ul>
-<li>看看 <code>processFromSmem</code> 内层 <code>for (uint dotIdx = 0; dotIdx &lt; BK; ++dotIdx)</code>：每次先从 SMEM 加载 <code>regM</code>、<code>regN</code>（延迟约 20–30 周期），紧接着立刻用同一批 <code>regM</code>、<code>regN</code> 做外积 <code>FFMA</code>。如果不对 <code>regM[2]</code>、<code>regN[2]</code> 做寄存器级 ping-pong 预取，每个 <code>dotIdx</code> 边界都会产生 <code>Stall Short Scoreboard</code>（等待 <code>LDS</code> 返回）。</li>
-</ul>
+<li>
+<p><strong>两级存储算术强度与周期预算</strong>：
+\[\text{AI}_{\text{GMEM}} = \frac{2 B_M B_N B_K}{4(B_M B_K + B_K B_N)} = \frac{524{,}288\text{ FLOP}}{16{,}384\text{ B}} = \mathbf{32.0\text{ FLOP/B}}\]
+\[\text{AI}_{\text{SMEM}} = \frac{2(W_{\text{MITER}} T_M)(W_{\text{NITER}} T_N)}{4(W_{\text{MITER}} T_M + W_{\text{NITER}} T_N)} = \frac{256\text{ FLOP}}{96\text{ B}} = \mathbf{2.67\text{ FLOP/B}} \quad (\text{每 1 次 LDS.128 驱动 21.33 次 FFMA})\]
+单块单轮计算含 $262{,}144$ 次 <code>FFMA</code>；在 2 Blocks/SM 并发时，每块分摊约 64 FP32 CUDA Core，理论纯计算耗时 $T_{\text{comp}} \approx 262{,}144 / 64 = 4{,}096$ 周期，远大于 L2 命中（~200 周期）或单次 DRAM 访存延迟（~400–500 周期）——这意味着<strong>只要流水线本身无阻塞，GMEM 访存延迟完全可以被藏在计算周期背后</strong>。</p>
 </li>
 </ol>
-<details class="problem-details"><summary>源码与 SASS 细节：为何矩阵 B 触发 cp.async.cg.16 而矩阵 A 退化为 4 条 cp.async.ca.4？</summary><div class="details-body"><p>在 Ampere PTX ISA 中，<code>cp.async</code> 有两种缓存修饰符：</p>
-<ul>
-<li><code>cp.async.ca.shared.global [dst], [src], size</code>：支持 <code>size</code> $\in \{4, 8, 16\}$ 字节，数据同时缓存于 L1 与 L2（<code>ca</code> = cache all levels）。</li>
-<li><code>cp.async.cg.shared.global [dst], [src], 16</code>：<strong>仅支持 <code>size = 16</code> 字节</strong>，数据仅缓存于 L2 并直接旁路 L1 写入 SMEM（<code>cg</code> = cache global），不污染 L1 数据缓存且单条指令搬运带宽最高。</li>
-</ul>
-<p>对照 <code>12_kernel_double_buffering.cuh</code> 的 <code>loadFromGmem</code>：</p>
-<pre><code class="hljs language-cpp"><span class="hljs-comment">// 矩阵 A：为了转置，4 个元素分散到 4 个不同行，被迫发 4 条 4B 异步拷贝 -&gt; 4 × cp.async.ca (size=4)</span>
-cuda::<span class="hljs-built_in">memcpy_async</span>(&amp;As[(innerColA * <span class="hljs-number">4</span> + <span class="hljs-number">0</span>) * BM + innerRowA + offset],
-                   &amp;A[(innerRowA + offset) * K + innerColA * <span class="hljs-number">4</span>],
-                   cuda::<span class="hljs-built_in">aligned_size_t</span>&lt;<span class="hljs-keyword">sizeof</span>(<span class="hljs-type">float</span>)&gt;(<span class="hljs-keyword">sizeof</span>(<span class="hljs-type">float</span>)), barrier);
-<span class="hljs-comment">// ... 重复 +1, +2, +3 共 4 次</span>
-
-<span class="hljs-comment">// 矩阵 B：源与目标均 16B 连续对齐 -&gt; 1 × cp.async.cg (size=16)</span>
-cuda::<span class="hljs-built_in">memcpy_async</span>(&amp;Bs[(innerRowB + offset) * BN + innerColB * <span class="hljs-number">4</span>],
-                   &amp;B[(innerRowB + offset) * N + innerColB * <span class="hljs-number">4</span>],
-                   cuda::<span class="hljs-built_in">aligned_size_t</span>&lt;<span class="hljs-keyword">sizeof</span>(float4)&gt;(<span class="hljs-keyword">sizeof</span>(float4)), barrier);
-</code></pre>
-<p><strong>工业级解法</strong>：不要在 GMEM $\rightarrow$ SMEM 阶段拆散矩阵 A 来做标量转置！而是保持矩阵 A 原样按 <strong>16B 连续块通过 <code>cp.async.cg</code> 整体搬入 SMEM</strong>（配合 <strong>XOR Swizzle</strong> 映射规避 Bank Conflict），再在 SMEM $\rightarrow$ RF 阶段利用高带宽的 <code>LDS</code>（或 Tensor Core 场景下的 <code>ldmatrix.trans</code> 硬件转置指令）完成转置读取。</p>
-</div></details>
+</div>
+<p>在下方交互计算器中，固定 <code>BM = BN = 128</code>、<code>TM = TN = 8</code>（对应单线程 64 累加器，K12 通过 <code>WNITER = 4</code> 进一步扩至 128 累加器），将 <code>BK</code> 从 <code>8</code> 拖至 <code>16</code> 再到 <code>32</code>，观察单缓冲 <strong>SMEM 占用/Block</strong> 如何从 <code>8 KB → 16 KB → 32 KB</code> 翻倍增长——乘以双缓冲系数 <code>2×</code>（及 CUTLASS 多级流水系数 <code>3×–4×</code>）即可直接看到 <code>BK = 16</code> 是兼顾双缓冲不撞破 48 KB 静态上限与高计算/同步比的唯一甜点：</p>
+<div class="interactive-widget" data-widget="sgemm-tiling-ai"></div>
 <hr>
-<h2 id="全景横向对比k10-vs-k11-vs-k12-vs-cutlass-cublas">全景横向对比：K10 vs K11 vs K12 vs CUTLASS / cuBLAS</h2>
+<h2 id="3-全块协同两级流水线状态机与源码逐段剖析">3. 全块协同两级流水线状态机与源码逐段剖析</h2>
+<p>Kernel 12 的主干执行流（<code>12_kernel_double_buffering.cuh</code> L108–L229）呈现标准的 <strong>Prologue → Main Loop → Epilogue</strong> 三段式异步软件流水线。先看完整状态流转，再深究循环边界与同步语义：</p>
+<pre><code class="hljs language-text">时间轴 ──▶
+Prologue:
+  [全块 128T 发起 Tile 0 → Slot 0 (绑定 frontBarrier)]  ──(非阻塞，立刻入循环)
+
+Main Loop (bkIdx = 0, BK, ..., K - 2*BK，共 K/BK - 1 轮):
+  ┌─ 1. 全块发起 Tile k+1 → Slot (1-off) (绑定 backBarrier)  ← 后台异步搬运开始
+  │  2. (*frontBarrierPtr).arrive_and_wait()                 ← 等待 Tile k 写完 SMEM
+  │  3. 全块 128T 执行 processFromSmem(Slot off)             ← 100% Warp 满载 FFMA，与 Tile k+1 搬运并行
+  │  4. A += BK; B += BK * N; 翻转 off，交换 front/back 屏障指针
+  └─ 5. __syncthreads()                                      ← 防止快 Warp 进入下轮覆写旧槽位（WAR 冒险）
+
+Epilogue:
+  (*frontBarrierPtr).arrive_and_wait()                       ← 等待最后一块 Tile (K/BK - 1)
+  全块 128T 执行 processFromSmem(Slot off)
+  float4 向量化读-改-写矩阵 C（alpha * acc + beta * C）
+</code></pre>
 <div class="table-wrap"><table>
 <thead>
 <tr>
-<th style="text-align:left">核心指标</th>
-<th style="text-align:left">Kernel 10（Warptiling）</th>
-<th style="text-align:left">Kernel 11（半块分工双缓冲）</th>
+<th style="text-align:left">流水阶段</th>
+<th style="text-align:left">前台槽位 <code>offset</code>（<code>frontBarrierPtr</code>）</th>
+<th style="text-align:left">后台槽位 <code>1 - offset</code>（<code>backBarrierPtr</code>）</th>
+<th style="text-align:left">关键同步与硬件并行度</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td style="text-align:left"><strong>初始化</strong>（L108–L116）</td>
+<td style="text-align:left"><code>thread_rank() == 0</code> 初始化 <code>frontBarrier</code> 预期到达数 <code>128</code></td>
+<td style="text-align:left">同步初始化 <code>backBarrier</code> 预期到达数 <code>128</code></td>
+<td style="text-align:left"><code>__syncthreads()</code> 确保屏障构造对全块可见</td>
+</tr>
+<tr>
+<td style="text-align:left"><strong>Prologue</strong>（L165–L167）</td>
+<td style="text-align:left">全块 128 线程向槽位 <code>0</code> 异步发射 <code>Tile 0</code> 拷贝</td>
+<td style="text-align:left">空闲</td>
+<td style="text-align:left">非阻塞发射，无等待直接进入主循环</td>
+</tr>
+<tr>
+<td style="text-align:left"><strong>Main Loop</strong>（L170–L194）</td>
+<td style="text-align:left"><code>arrive_and_wait()</code> 等待 <code>Tile k</code> 落盘后，<strong>100% 线程</strong>执行 <code>processFromSmem</code></td>
+<td style="text-align:left">在等待与计算<strong>之前</strong>，先异步发射 <code>Tile k+1</code> 拷贝，与前台计算完全重叠</td>
+<td style="text-align:left">循环末尾交换指针并执行 <code>__syncthreads()</code> 消除 WAR 冒险</td>
+</tr>
+<tr>
+<td style="text-align:left"><strong>Epilogue</strong>（L197–L228）</td>
+<td style="text-align:left"><code>arrive_and_wait()</code> 后计算末块 <code>Tile (K/BK - 1)</code></td>
+<td style="text-align:left">无新拷贝</td>
+<td style="text-align:left">内层以 <code>resIdxN += 4</code> 对 <code>C_interim</code> 做 128-bit <code>float4</code> 向量化写回</td>
+</tr>
+</tbody>
+</table></div>
+<h3 id="31-循环边界与尾部-syncthreads-的必要性证明">3.1 循环边界与尾部 <code>__syncthreads()</code> 的必要性证明</h3>
+<p>阅读 <code>runSgemmDoubleBuffering2</code> 的主循环（L170–L194）时，有两个极易被忽视的并发与边界细节：</p>
+<ol>
+<li><strong>为什么每轮末尾已经经过 <code>frontBarrier.arrive_and_wait()</code>，还必须额外加一道 <code>__syncthreads()</code>（L193）？</strong>
+<ul>
+<li><code>frontBarrier.arrive_and_wait()</code> 位于 <code>processFromSmem</code> <strong>之前</strong>，它只保证“所有线程进入本轮计算前，<code>Tile k</code> 已写完槽位 <code>offset</code>”。</li>
+<li>在 <code>processFromSmem</code> 执行期间，不同 Warp 的进度会因调度器微幅波动而分化。假设 Warp 0 率先算完槽位 <code>0</code>（<code>Tile 0</code>），翻转 <code>offset</code> 并交换指针后立即跳入下一轮循环的 L172，发起 <code>Tile 2</code> 的 <code>cp.async</code> 写入槽位 <code>0</code>——<strong>此时 Warp 3 可能尚未读完槽位 <code>0</code> 中的 <code>Tile 0</code> 数据</strong>！这就构成了典型的共享内存 <strong>Write-After-Read（WAR）数据竞争</strong>。</li>
+<li>L193 的 <code>__syncthreads()</code> 强制全块 4 个 Warp 全部退出 <code>processFromSmem</code> 后才允许进入下一轮覆盖旧槽位。</li>
+</ul>
+</li>
+<li><strong>无符号循环边界不变量</strong>：
+<ul>
+<li>主循环条件写作 <code>for (uint bkIdx = 0; bkIdx &lt; K - BK; bkIdx += BK)</code>。当 $K \ge BK$ 且 $BK \mid K$ 时，主循环精确执行 $K/BK - 1$ 轮（覆盖 <code>Tile 0</code> 至 <code>Tile K/BK - 2</code>），连同 Epilogue 恰好算完全部 $K/BK$ 块。若工程中遇到 $K < BK$，无符号减法 <code>K - BK</code> 会下溢导致越界，因此实际部署需保证 $K \ge BK$ 或改用有符号/前置条件判断。</li>
+</ul>
+</li>
+</ol>
+<hr>
+<h2 id="4-逐行解剖kernel-12-尚未根除的三处微架构短板">4. 逐行解剖：Kernel 12 尚未根除的三处微架构短板</h2>
+<p>尽管 Kernel 12 的整体流水线拓扑远胜 Kernel 11，但将源码逐行映射到 Ampere PTX / SASS 指令流后，可以定位到三处硬伤——正是它们令 Kernel 12 停留在“异步实验原型”，未能超越 Kernel 10 或追平 cuBLAS。</p>
+<h3 id="短板一最致命矩阵-a-实时转置击碎-16b-cpasynccg并引发-4-way-写-bank-conflict">短板一（最致命）：矩阵 A 实时转置击碎 16B <code>cp.async.cg</code>，并引发 4-way 写 Bank Conflict</h3>
+<p>先展开 <code>loadFromGmem</code>（L21–L45）在默认配置（<code>NUM_THREADS = 128, BM = 128, BN = 128, BK = 16</code>）下的线程索引与地址映射：</p>
+<ul>
+<li>
+<p><strong>矩阵 B（行主序直写 <code>Bs</code>）</strong>：
+\[\text{innerRowB} = \left\lfloor \frac{\text{tid}}{B_N / 4} \right\rfloor = \left\lfloor \frac{\text{tid}}{32} \right\rfloor = \text{warpIdx} \in [0, 3], \qquad \text{innerColB} = \text{tid} \bmod 32 = \text{lane} \in [0, 31]\]
+\[\text{rowStrideB} = \frac{128}{32} = 4 \implies \text{循环 } \frac{16}{4} = 4 \text{ 轮}\]
+每条 <code>cuda::memcpy_async</code> 拷贝 <code>aligned_size_t&lt;sizeof(float4)&gt;(16)</code>（16 字节），同一 Warp 的 32 线程连续读取 $32 \times 16\text{ B} = 512\text{ B}$（4 条完整 128B 缓存行），直写 <code>Bs</code> 中连续的 128 个 <code>float</code>。编译生成最优指令 <strong><code>cp.async.cg.shared.global</code>（128-bit，绕过 L1）</strong>，每 8 线程子事务精准铺满 32 个 SMEM Bank，<strong>0-way Bank Conflict</strong>，每线程每轮仅发射 <strong>4 条</strong>异步拷贝指令。</p>
+</li>
+<li>
+<p><strong>矩阵 A（实时转置写入 <code>As</code>）</strong>：
+\[\text{innerRowA} = \left\lfloor \frac{\text{tid}}{B_K / 4} \right\rfloor = \left\lfloor \frac{\text{tid}}{4} \right\rfloor \in [0, 31], \qquad \text{innerColA} = \text{tid} \bmod 4 \in [0, 3]\]
+\[\text{rowStrideA} = \frac{128 \times 4}{16} = 32 \implies \text{循环 } \frac{128}{32} = 4 \text{ 轮}\]
+由于写入 <code>As</code> 时做了列主序转置，原本在 GMEM 中相邻的 4 个 <code>float</code>（$j = 0, 1, 2, 3$）落在了 <code>As</code> 中相距 <code>BM = 128</code> 个 <code>float</code>（<strong>512 字节</strong>）的 4 个离散地址，源码被迫将其拆成 <strong>4 次 4 字节标量 <code>cuda::memcpy_async</code></strong>（每线程每轮高达 <strong>16 条</strong>指令）！</p>
+</li>
+</ul>
+<p>这不仅带来指令条数 4 倍膨胀，还会触发三重连锁性能退化：</p>
+<div class="formula-card">
+<div class="box-label">数学证明 · 矩阵 A 标量 <code>cp.async.ca</code> 的 4-way SMEM 写 Bank Conflict</div>
+<p>取同一 Warp 内 32 个线程（$\text{lane} \in \{0, 1, \dots, 31\}$），其 <code>innerRowA</code> $= \lfloor \text{lane}/4 \rfloor \in [0, 7]$，<code>innerColA</code> $= \text{lane} \bmod 4 \in [0, 3]$。</p>
+<p>在 <code>loadFromGmem</code> L22–L37 的任意一条标量拷贝（固定 <code>offset</code> 与 $j \in \{0,1,2,3\}$）中，线程 <code>lane</code> 写入 <code>As</code> 的 32-bit 字偏移为：
+\[\text{word\_idx}(\text{lane}) = \big(4 \cdot (\text{lane} \bmod 4) + j\big) \cdot B_M + \left\lfloor \frac{\text{lane}}{4} \right\rfloor + \text{offset}\]</p>
+<p>代入 $B_M = 128$，对 SMEM 的 32 个 Bank 取模。因为 $128 \equiv 0 \pmod{32}$，第一项被模 32 <strong>完全消去</strong>：
+\[\text{Bank}(\text{lane}) = \text{word\_idx}(\text{lane}) \bmod 32 = \left(\left\lfloor \frac{\text{lane}}{4} \right\rfloor + \text{offset}\right) \bmod 32\]</p>
+<p><strong>结论</strong>：<code>innerColA</code> 彻底从 Bank 编号中消失！对于同一行的 4 个连续线程（如 <code>lane = 0, 1, 2, 3</code>，满足 $\lfloor \text{lane}/4 \rfloor = 0$），它们分别写入 4 个不同的字地址（<code>0, 512, 1024, 1536</code>），却<strong>全部撞在同一个 Bank 0 上</strong>！</p>
+<ul>
+<li>共享内存读操作遇到相同地址可合并广播，但<strong>写操作命中同一 Bank 的不同地址必须串行化</strong>；</li>
+<li>整个 Warp 32 线程仅分散在 8 个 Bank 上，每条标量 <code>cp.async.ca</code> 均触发 <strong>4-way SMEM Write Bank Conflict</strong>！</li>
+</ul>
+</div>
+<details class="problem-details"><summary>源码与 Ampere PTX ISA 对照：为何矩阵 B 走 cp.async.cg.16 而矩阵 A 退化为 4 条 cp.async.ca.4？</summary><div class="details-body"><p>在 Ampere PTX ISA 规范中，<code>cp.async</code> 提供两种缓存路径修饰符：</p>
+<ul>
+<li><code>cp.async.ca.shared.global [dst], [src], size</code>：<code>ca</code>（cache all levels）同时经过 L1 与 L2，支持 <code>size</code> $\in \{4, 8, 16\}$ 字节。</li>
+<li><code>cp.async.cg.shared.global [dst], [src], 16</code>：<code>cg</code>（cache global）<strong>严格要求 <code>size = 16</code> 字节</strong>，数据仅缓存在 L2 并旁路 L1 直写 SMEM，避免污染 L1 数据缓存且单条指令吞吐最高。</li>
+</ul>
+<p>对照 <code>12_kernel_double_buffering.cuh</code> 第 21–45 行：</p>
+<pre><code class="hljs language-cpp"><span class="hljs-comment">// 矩阵 A：转置导致目标地址跨度 BM=128 floats (512B)，被迫拆成 4 × 4B -&gt; 4 × cp.async.ca (size=4)</span>
+<span class="hljs-comment">// 叠加 BM % 32 == 0，每条指令均产生 4-way SMEM Write Bank Conflict</span>
+<span class="hljs-keyword">for</span> (uint offset = <span class="hljs-number">0</span>; offset + rowStrideA &lt;= BM; offset += rowStrideA) {
+  cuda::<span class="hljs-built_in">memcpy_async</span>(&amp;As[(innerColA * <span class="hljs-number">4</span> + <span class="hljs-number">0</span>) * BM + innerRowA + offset],
+                     &amp;A[(innerRowA + offset) * K + innerColA * <span class="hljs-number">4</span>],
+                     cuda::<span class="hljs-built_in">aligned_size_t</span>&lt;<span class="hljs-keyword">sizeof</span>(<span class="hljs-type">float</span>)&gt;(<span class="hljs-keyword">sizeof</span>(<span class="hljs-type">float</span>)), barrier);
+  <span class="hljs-comment">// ... +1, +2, +3 重复共 4 次</span>
+}
+
+<span class="hljs-comment">// 矩阵 B：源与目标均 16B 连续对齐 -&gt; 1 × cp.async.cg (size=16)，0-way Bank Conflict</span>
+<span class="hljs-keyword">for</span> (uint offset = <span class="hljs-number">0</span>; offset + rowStrideB &lt;= BK; offset += rowStrideB) {
+  cuda::<span class="hljs-built_in">memcpy_async</span>(&amp;Bs[(innerRowB + offset) * BN + innerColB * <span class="hljs-number">4</span>],
+                     &amp;B[(innerRowB + offset) * N + innerColB * <span class="hljs-number">4</span>],
+                     cuda::<span class="hljs-built_in">aligned_size_t</span>&lt;<span class="hljs-keyword">sizeof</span>(float4)&gt;(<span class="hljs-keyword">sizeof</span>(float4)), barrier);
+}
+</code></pre>
+<p><strong>工业级根治方案</strong>：放弃在 GMEM → SMEM 阶段拆散矩阵 A 做标量转置。保持矩阵 A 原样按 <strong>16B 连续块通过 <code>cp.async.cg</code></strong> 写入 SMEM，并结合第 5.2 节的 <strong>XOR Swizzle</strong> 交错布局消除 Bank Conflict；在 SMEM → Register File 阶段再由高带宽 <code>LDS</code>（或 Tensor Core 场景下的硬件转置指令 <code>ldmatrix.trans</code>）按需读取。</p>
+</div></details>
+<h3 id="短板二每轮承担-mbarrier-syncthreads-双重同步开销">短板二：每轮承担 <code>mbarrier</code> + <code>__syncthreads()</code> 双重同步开销</h3>
+<p>Kernel 12 的主循环每步 <code>BK</code> 同时执行：</p>
+<ol>
+<li><code>(*frontBarrierPtr).arrive_and_wait()</code>（L178）：同步当前槽位异步拷贝完成；</li>
+<li><code>__syncthreads()</code>（L193）：防止下一轮覆盖旧槽位的 WAR 冒险。</li>
+</ol>
+<p>在 $K = 4096, B_K = 16$ 时，全循环共 256 步，引入超过 510 次块级同步栅栏。而在 CUTLASS 的 <strong>3–4 级环形缓冲（Multi-Stage Pipeline）</strong> 中，利用底层组追踪指令 <code>cp.async.commit_group</code> + <code>cp.async.wait_group &lt;S - 2&gt;</code>，每步 <code>BK</code> 只需 <strong>1 次 <code>__syncthreads()</code></strong> 即可同时完成消费等待与旧槽位复用保护（详见第 5.1 节推导）。</p>
+<h3 id="短板三缺失内层-smem-register-file-寄存器双缓冲">短板三：缺失内层 SMEM → Register File 寄存器双缓冲</h3>
+<p>检视 <code>processFromSmem</code>（L55–L86）的内层归约循环 <code>for (uint dotIdx = 0; dotIdx &lt; BK; ++dotIdx)</code>：</p>
+<ul>
+<li>先发射 2 条 <code>LDS.128</code> 填满 <code>regM[8]</code>、4 条 <code>LDS.128</code> 填满 <code>regN[16]</code>（Ampere SMEM <code>LDS</code> 延迟约 <strong>20–30 周期</strong>）；</li>
+<li>紧接着下一行立即消费同一批 <code>regM</code>、<code>regN</code> 执行 128 次 <code>FFMA</code>。</li>
+</ul>
+<p>因为没有对 <code>regM</code>、<code>regN</code> 建立双缓冲预取，每个 <code>dotIdx</code> 边界的第一条 <code>FFMA</code> 都会撞上 <code>Stall Short Scoreboard</code> 空等 <code>LDS.128</code> 返回，在一个 <code>BK = 16</code> 分块内连续触发 16 次停顿。</p>
+<hr>
+<h2 id="5-全景横向对比k10-vs-k11-vs-k12-vs-cutlass-cublas">5. 全景横向对比：K10 vs K11 vs K12 vs CUTLASS / cuBLAS</h2>
+<div class="table-wrap"><table>
+<thead>
+<tr>
+<th style="text-align:left">核心微架构维度</th>
+<th style="text-align:left"><a href="../k10-warptiling/">Kernel 10</a>（Warptiling）</th>
+<th style="text-align:left"><a href="../k11-double-buffering/">Kernel 11</a>（半块双缓冲）</th>
 <th style="text-align:left">Kernel 12（<code>cp.async</code> 双缓冲）</th>
 <th style="text-align:left">CUTLASS / cuBLAS（SIMT FP32）</th>
 </tr>
 </thead>
 <tbody>
 <tr>
-<td style="text-align:left"><strong>GMEM $\rightarrow$ SMEM 缓冲深度</strong></td>
+<td style="text-align:left"><strong>GMEM → SMEM 缓冲深度</strong></td>
 <td style="text-align:left">1 级（单缓冲）</td>
-<td style="text-align:left">2 级（B0/B1）</td>
-<td style="text-align:left">2 级（B0/B1）</td>
-<td style="text-align:left">3–4 级环形缓冲（Multi-stage）</td>
+<td style="text-align:left">2 级（B0 / B1）</td>
+<td style="text-align:left">2 级（B0 / B1）</td>
+<td style="text-align:left">3–4 级环形缓冲（Multi-Stage）</td>
 </tr>
 <tr>
-<td style="text-align:left"><strong>数据通路</strong></td>
-<td style="text-align:left">GMEM $\rightarrow$ RF $\rightarrow$ SMEM</td>
-<td style="text-align:left">GMEM $\rightarrow$ RF $\rightarrow$ SMEM</td>
-<td style="text-align:left">GMEM $\rightarrow$ SMEM（绕过 RF）</td>
-<td style="text-align:left">GMEM $\rightarrow$ L2 $\rightarrow$ SMEM（16B <code>cp.async.cg</code>）</td>
+<td style="text-align:left"><strong>数据搬运通路</strong></td>
+<td style="text-align:left">GMEM → RF → SMEM</td>
+<td style="text-align:left">GMEM → RF → SMEM</td>
+<td style="text-align:left">GMEM → SMEM（绕过 RF）</td>
+<td style="text-align:left">GMEM → L2 → SMEM（16B <code>cp.async.cg</code>）</td>
 </tr>
 <tr>
 <td style="text-align:left"><strong>计算 Warp 利用率</strong></td>
 <td style="text-align:left">100%（加载期 0%）</td>
 <td style="text-align:left">Phase 1/3 仅 <strong>50%</strong>，Phase 2 为 100%</td>
-<td style="text-align:left"><strong>100%</strong>（与异步加载并行）</td>
-<td style="text-align:left"><strong>100%</strong>（加载几乎完全隐藏）</td>
+<td style="text-align:left"><strong>100%</strong>（与异步搬运重叠）</td>
+<td style="text-align:left"><strong>100%</strong>（搬运几乎完全隐藏）</td>
 </tr>
 <tr>
 <td style="text-align:left"><strong>单 Block 静态 SMEM</strong></td>
-<td style="text-align:left">12–16 KB</td>
+<td style="text-align:left">16 KB</td>
 <td style="text-align:left"><strong>48 KB</strong>（默认配置）</td>
 <td style="text-align:left"><strong>32 KB</strong>（默认配置）</td>
 <td style="text-align:left">32–64 KB（动态 SMEM + Opt-in）</td>
 </tr>
 <tr>
 <td style="text-align:left"><strong>GA102 单 SM 驻留块数</strong></td>
-<td style="text-align:left">2 Blocks（16 Warps）</td>
+<td style="text-align:left">2 Blocks（8 Warps）</td>
 <td style="text-align:left"><strong>1 Block（8 Warps，活跃 4 Warps）</strong></td>
 <td style="text-align:left">2–3 Blocks（8–12 Warps）</td>
 <td style="text-align:left">2+ Blocks（满载 4 Scheduler）</td>
 </tr>
 <tr>
-<td style="text-align:left"><strong>矩阵 A 访存指令</strong></td>
+<td style="text-align:left"><strong>矩阵 A 加载指令与冲突</strong></td>
 <td style="text-align:left"><code>LDG.E.128</code> + 4×<code>STS.32</code></td>
 <td style="text-align:left"><code>LDG.E.128</code> + 4×<code>STS.32</code></td>
-<td style="text-align:left"><strong>4× 4B <code>cp.async.ca</code></strong>（短板）</td>
-<td style="text-align:left">16B <code>cp.async.cg</code> + XOR Swizzle</td>
+<td style="text-align:left"><strong>4× 4B <code>cp.async.ca</code></strong> + <strong>4-way 写冲突</strong></td>
+<td style="text-align:left"><strong>16B <code>cp.async.cg</code></strong> + XOR Swizzle（0 冲突）</td>
 </tr>
 <tr>
-<td style="text-align:left"><strong>SMEM $\rightarrow$ RF 流水</strong></td>
-<td style="text-align:left">无</td>
-<td style="text-align:left">无</td>
-<td style="text-align:left">无</td>
-<td style="text-align:left">双缓冲 <code>regM[2]</code>/<code>regN[2]</code> + <code>LDS.128</code></td>
+<td style="text-align:left"><strong>每 <code>BK</code> 步块级同步数</strong></td>
+<td style="text-align:left">2×<code>__syncthreads()</code></td>
+<td style="text-align:left">1.5×<code>__syncthreads()</code>（3 次/2 块）</td>
+<td style="text-align:left"><code>mbarrier</code> + <code>__syncthreads()</code></td>
+<td style="text-align:left"><strong>1×<code>__syncthreads()</code></strong> + <code>wait_group</code></td>
 </tr>
 <tr>
-<td style="text-align:left"><strong>4096×4096 性能（A6000）</strong></td>
+<td style="text-align:left"><strong>SMEM → RF 寄存器流水</strong></td>
+<td style="text-align:left">无</td>
+<td style="text-align:left">无</td>
+<td style="text-align:left">无</td>
+<td style="text-align:left">双缓冲 <code>regM[2]</code> / <code>regN[2]</code> + <code>LDS.128</code></td>
+</tr>
+<tr>
+<td style="text-align:left"><strong>4096³ 实测（RTX A6000）</strong></td>
 <td style="text-align:left"><strong>21,779.3 GFLOP/s（93.7%）</strong></td>
 <td style="text-align:left"><strong>17,278.3 GFLOP/s（74.3%）</strong></td>
-<td style="text-align:left">实验原型</td>
+<td style="text-align:left">实验原型（未入榜基准表）</td>
 <td style="text-align:left"><strong>23,249.6 GFLOP/s（100.0%）</strong></td>
 </tr>
 </tbody>
 </table></div>
 <hr>
-<h2 id="收割最后-6937-rightarrow-100-cublas工业级-simt-sgemm-的五把手术刀">收割最后 6%（93.7% $\rightarrow$ 100% cuBLAS）：工业级 SIMT SGEMM 的五把手术刀</h2>
-<p>要跨过 Kernel 10 与 cuBLAS 之间最后的 <strong>1,470 GFLOP/s（6.3%）</strong> 鸿沟，靠的不再是某一项宏观分块技巧，而是五项面向微架构流水线极限的精细化工程：</p>
-<h3 id="1-两级软件流水线gmem-rightarrow-smem-smem-rightarrow-rf">1. 两级软件流水线（GMEM $\rightarrow$ SMEM + SMEM $\rightarrow$ RF）</h3>
-<p>正如 Simon Boehm 在“Work in Progress”中所指出的，CUTLASS 的高效秘诀在于<strong>同时在两个存储层级建立软件流水</strong>：</p>
+<h2 id="6-收割最后-63937-100-cublas五把微架构手术刀">6. 收割最后 6.3%（93.7% → 100% cuBLAS）：五把微架构手术刀</h2>
+<p>跨越 Kernel 10 与 cuBLAS 之间最后的 <strong>1,470.3 GFLOP/s（6.3%）</strong> 差距，靠的是五项面向微架构流水线极限的系统工程：</p>
+<h3 id="61-两级软件流水线外层-s-stage-环形缓冲-内层寄存器-ping-pong">6.1 两级软件流水线（外层 $S$-Stage 环形缓冲 + 内层寄存器 Ping-Pong）</h3>
+<p>正如 Simon Boehm 在原文“Work in Progress”中指出的，CUTLASS 的核心在于<strong>同时在 GMEM → SMEM 与 SMEM → RF 两个存储层级建立软件流水</strong>：</p>
+<ol>
+<li>
+<p><strong>外层流水（$S = 3$ 或 $4$ 级环形缓冲，单次同步消除 WAR 冒险）</strong>：</p>
 <ul>
-<li><strong>外层流水（GMEM $\rightarrow$ SMEM，3–4 级环形缓冲）</strong>：在进入主循环前预发射 $S - 1$ 组 <code>cp.async</code>（例如 $S = 3$ 时先发 <code>Tile 0</code> 与 <code>Tile 1</code>），循环内每轮发 <code>Tile k + S - 1</code> 后只需 <code>cp.async.wait_group &lt;S - 2&gt;</code> 等待最早一组完成，既隐藏更长尾的 DRAM 延迟，又只需单次 <code>__syncthreads()</code>。</li>
-<li><strong>内层流水（SMEM $\rightarrow$ Register File，双缓冲寄存器片）</strong>：将 <code>regM</code>、<code>regN</code> 扩展为 <code>regM[2][WMITER * TM]</code> 与 <code>regN[2][WNITER * TN]</code>。在进入 <code>dotIdx</code> 循环前预加载 <code>dotIdx = 0</code> 到槽位 <code>0</code>；随后在用槽位 <code>0</code> 执行 <code>TM × TN</code> 次 <code>FFMA</code> 的同时，提前发射 <code>dotIdx + 1</code> 的 <code>LDS.128</code> 到槽位 <code>1</code>。因为 64 次 <code>FFMA</code> 足以完全覆盖约 25 周期的 <code>LDS</code> 延迟，<code>Stall Short Scoreboard</code> 几乎清零。</li>
+<li>分配 <code>As[S * BM * BK]</code>、<code>Bs[S * BK * BN]</code>。以 $S = 3$ 为例：</li>
+<li><strong>Prologue</strong>：连续发射 <code>Tile 0</code>（→ 槽位 <code>0</code>）并调用 <code>cp.async.commit_group</code>，再发射 <code>Tile 1</code>（→ 槽位 <code>1</code>）并 <code>commit_group</code>。此时队列中有 2 组在飞事务。</li>
+<li><strong>Main Loop 第 $t$ 轮</strong>：
+<ol>
+<li>执行 <code>cp.async.wait_group &lt;1&gt;</code>（一般形式为 <code>&lt;S - 2&gt;</code>）：确保在飞组数 $\le 1$，从而保证最早发射的 <code>Tile t</code>（槽位 $t \bmod 3$）已彻底写入 SMEM；</li>
+<li>执行<strong>唯一的 1 次 <code>__syncthreads()</code></strong>：既确保全块看见 <code>Tile t</code> 就绪，又确保全块已结束第 $t - 1$ 轮对槽位 $(t - 1) \bmod 3$ 的读取；</li>
+<li>发射 <code>Tile t + 2</code> 写入槽位 $(t + 2) \bmod 3$（该槽位上一次被读取是在 $t - 1$ 轮，已隔着刚完成的 <code>__syncthreads()</code>，<strong>严格无 WAR 冒险</strong>！）并 <code>commit_group</code>；</li>
+<li>全块计算 <code>Tile t</code>。</li>
+</ol>
+</li>
+<li>效果：既能用 2–3 轮计算周期吸收 DRAM 长尾延迟（400–600 周期），又把块级同步减半至每 <code>BK</code> 仅 <strong>1 次 <code>__syncthreads()</code></strong>。</li>
 </ul>
-<h3 id="2-smem-xor-swizzle鱼与熊掌兼得的无冲突布局">2. SMEM XOR Swizzle：鱼与熊掌兼得的无冲突布局</h3>
-<p>在 Part 7–8（Kernel 7 &amp; 8）中我们看到，简单的 Extra-Col Padding 虽然消除了 Bank Conflict，却破坏了 16 字节对齐、导致无法生成 <code>LDS.128</code> 并且浪费宝贵的共享内存。现代 CUTLASS / Triton 普遍采用 <strong>XOR Swizzle（异或交错映射）</strong>：</p>
-<p>\[
-\text{col}_{\text{swizzled}} = \text{col}_{\text{vec}} \oplus (\text{row} \bmod B)
-\]</p>
-<p>其中 $\text{col}_{\text{vec}}$ 以 <strong>128-bit（4 个 <code>float</code>）</strong> 为单位。由于按 16 字节块做异或置换：</p>
+</li>
+<li>
+<p><strong>内层流水（SMEM → RF 寄存器双缓冲）</strong>：</p>
 <ul>
-<li><strong>16B 连续性被严格保持</strong>：每次 <code>cp.async.cg</code>（写入）和 <code>LDS.128</code>（读取）依然落在单个对齐的 128-bit 块内；</li>
-<li><strong>跨行访存的 Bank 编号被打散为双射排列</strong>：同一 Warp 内访问不同行、相同逻辑列的线程会落入互不相同的 SMEM Bank，<strong>以零额外字节开销实现 0-way Bank Conflict</strong>。</li>
+<li>将 <code>regM[8]</code>、<code>regN[16]</code> 扩展为双缓冲 <code>regM[2][8]</code>、<code>regN[2][16]</code>（仅增加 <strong>24 个寄存器/线程</strong>，核心数组合计 176 寄存器，仍远低于 255 上限）。</li>
+<li>进入 <code>dotIdx</code> 循环前预加载 <code>dotIdx = 0</code> 到槽位 <code>0</code>；循环体内用槽位 <code>p</code> 执行 128 次 <code>FFMA</code> 的同时，提前向槽位 <code>1 - p</code> 发射 <code>dotIdx + 1</code> 的 6 条 <code>LDS.128</code>。128 条 <code>FFMA</code> 提供的发射窗口（$\ge 128$ 周期）远超 20–30 周期的 <code>LDS</code> 延迟，<code>Stall Short Scoreboard</code> 趋近于零。</li>
 </ul>
-<h3 id="3-cta-光栅化重排threadblock-swizzling提升-l2-缓存命中率">3. CTA 光栅化重排（Threadblock Swizzling）提升 L2 缓存命中率</h3>
-<p>默认情况下，GPU 硬件调度器按行优先顺序发射 <code>(blockIdx.x, blockIdx.y)</code>。对于 $4096 \times 4096$ 矩阵（$BM = BN = 128$，共 $32 \times 32 = 1024$ 个 CTA），RTX A6000 的 84 个 SM 在同一时刻并发执行的 CTA 会横跨一整行（32 个 B 列块），然后才切到下一行——这意味着 84 个 SM 同时把整个矩阵 B 的大量列块拉进仅 <strong>6 MB 的 L2 缓存</strong>，造成严重的 L2 抖动。</p>
-<p>通过 <strong>CTA Swizzling</strong>（例如按宽度为 <code>GROUP_M = 8</code> 的纵条纹或 Z-order / Hilbert 曲线重映射逻辑块坐标），同一时刻在 84 个 SM 上并发运行的 CTA 在输出矩阵 <code>C</code> 上聚集为一个近似正方形的二维区域（如 $8 \times 8$ 个 CTA）：</p>
+</li>
+</ol>
+<h3 id="62-smem-xor-swizzle零额外字节兼得-16b-对齐与-0-way-bank-conflict">6.2 SMEM XOR Swizzle：零额外字节兼得 16B 对齐与 0-way Bank Conflict</h3>
+<p>在 <a href="../k7-bank-conflicts/">Kernel 7</a> 与 <a href="../k8-bank-extra-col/">Kernel 8</a> 中，我们已经验证了线性 Padding 的两难困境：增加奇数个 Padding 列（如 <code>extraCols = 1</code> 或 <code>5</code>）虽能错开 Bank 模 32，却直接破坏 16 字节（<code>float4</code>）对齐，导致硬件无法生成 <code>cp.async.cg</code> 与 <code>LDS.128</code>；而增加 4 的倍数列又无法消除冲突。</p>
+<p>用下方 32-Bank 模拟器实测验证这一矛盾：将 <strong>矩阵列宽 Stride</strong> 拉到 <code>128</code>，依次将 <strong>Extra-Col Padding</strong> 从 <code>+0</code> 拖到 <code>+4</code>，观察“最大冲突路数”与“128-bit 向量化对齐”两个指标——你会看到 <strong>没有任何一个 Padding 值能同时点亮“1-way 无冲突”和“4-float 对齐 ✓”</strong>：</p>
+<div class="interactive-widget" data-widget="sgemm-bank-sim"></div>
+<p>现代 CUTLASS / Triton 用非线性 <strong>XOR Swizzle（异或交错映射）</strong> 从代数上彻底破解了这个死结：</p>
+<div class="formula-card">
+<div class="box-label">代数证明 · XOR Swizzle 为何同时保证 16B 对齐与行列双向 0-way 冲突</div>
+<p>将每 4 个连续 <code>float</code>（16 字节 = 4 个连续 Bank）打包为一个向量块，记逻辑坐标为行 $r$、向量列 $c \in \{0, 1, \dots, 7\}$（覆盖 32 个 Bank）、块内偏移 $k \in \{0, 1, 2, 3\}$。定义物理存储向量列：
+\[c_{\text{phys}}(r, c) = c \oplus (r \bmod 8)\]
+对应的 32-bit 字偏移为：
+\[\text{addr}_{\text{float}}(r, c, k) = r \cdot \text{stride} + 4 \cdot \big(c \oplus (r \bmod 8)\big) + k\]</p>
+<ol>
+<li><strong>严格维持 16B 对齐</strong>：异或仅作用于向量块号 $c$，不打散块内 4 个元素 $k \in \{0, 1, 2, 3\}$。因此任何一次 <code>cp.async.cg</code>（16B 写）或 <code>LDS.128</code>（16B 读）始终落在单个 16 字节对齐的连续区间内。</li>
+<li><strong>行访存零冲突（固定 $r$，遍历 $c \in \{0..7\}$）</strong>：在有限域 $\mathbb{F}_2^3$ 上，映射 $c \mapsto c \oplus (r \bmod 8)$ 是<strong>双射</strong>，8 个逻辑块一一映射到 8 组互不相交的 4-Bank 区间（覆盖全部 32 Bank） $\implies$ <strong>0-way Conflict</strong>。</li>
+<li><strong>列/转置访存零冲突（固定 $c$，遍历 $r \in \{0..7\}$）</strong>：映射 $r \mapsto c \oplus (r \bmod 8)$ 同样是 $\{0..7\}$ 上的<strong>双射</strong>，相邻 8 行同一逻辑列落入 8 组互不相同的 Bank 区间 $\implies$ <strong>0-way Conflict</strong>。</li>
+<li><strong>零空间浪费</strong>：SMEM 总字节数与无 Padding 完全相同，且地址变换在 PTX 中仅需单条低延迟整数指令 <code>XOR</code>。</li>
+</ol>
+</div>
+<h3 id="63-cta-光栅化重排threadblock-swizzling与-l2-复用率推导">6.3 CTA 光栅化重排（Threadblock Swizzling）与 L2 复用率推导</h3>
+<p>GPU 硬件调度器默认按行优先顺序派发 <code>(blockIdx.x, blockIdx.y)</code>。以 $4096 \times 4096$ 矩阵（$B_M = B_N = 128$，共 $32 \times 32 = 1024$ 个 CTA）和 RTX A6000（84 SMs，<strong>6 MB L2 缓存</strong>）为例，比较一个并发执行窗口内 $W = 64$ 个 CTA 的 L2 缓存工作集：</p>
 <ul>
-<li>它们共享相同的 8 行 A 块与 8 列 B 块；</li>
-<li>64 个 CTA 只需拉取 $8 + 8 = 16$ 份块数据（而非 $2 + 32 = 34$ 份），L2 缓存复用率提升超过 <strong>2 倍</strong>，直接降低 DRAM 流量与长尾延迟。</li>
+<li><strong>默认行优先派发</strong>（$64$ 个 CTA 横跨 $g_m = 2$ 行 × $g_n = 32$ 列）：
+<ul>
+<li>需拉取的独立 $A$ 行带数：$g_m = 2$（全 $K$ 体积 $2 \times 128 \times 4096 \times 4\text{ B} = 4\text{ MB}$）；</li>
+<li>需拉取的独立 $B$ 列带数：$g_n = 32$（全 $K$ 体积 $32 \times 4096 \times 128 \times 4\text{ B} = 64\text{ MB}$，超过 6 MB L2 容量 <strong>10.7 倍</strong>！）；</li>
+<li>独立数据带总数：$2 + 32 = \mathbf{34}$ 条。结果是矩阵 $B$ 在遍历完第一行 32 个 CTA 时就把 L2 彻底冲刷干净，后续行无法命中 L2。</li>
 </ul>
-<h3 id="4-sass-级指令调度与寄存器-bank-conflictffmareuse">4. SASS 级指令调度与寄存器 Bank Conflict（<code>FFMA.reuse</code>）</h3>
-<p>在 Ampere 架构中，每个 SM 分区的寄存器文件由 <strong>2–4 个物理寄存器 Bank</strong> 组成，如果单条 <code>FFMA Rd, Ra, Rb, Rc</code> 指令的三个源操作数落在同一个寄存器 Bank，就会触发寄存器读端口冲突并插入空泡。cuBLAS 的手写 SASS 内核不仅精细排列累加器寄存器编号以消除 Bank 冲突，还大量利用 <strong>Operand Reuse Cache</strong>（在 SASS 中标记为 <code>R12.reuse</code>）——当内层外积固定 <code>regM[i]</code> 并依次乘以 <code>regN[0..TN-1]</code> 时，只需从寄存器文件读取一次 <code>regM[i]</code>，后续乘法直接命中每操作数槽的 8-entry Reuse Cache，显著降低寄存器文件功耗与端口拥塞。</p>
-<h3 id="5-split-k-与-stream-k治理非方阵与-wave-quantization">5. Split-K 与 Stream-K：治理非方阵与 Wave Quantization</h3>
-<p>当矩阵规模较小或呈瘦长形状（如 $M, N$ 较小而 $K$ 极大）时，输出网格中的 CTA 总数可能不足以填满 84 个 SM，或者在最后一波（Tail Wave）只剩少数几个 SM 工作、其余 SM 全部空等（Wave Quantization）。工业库采用：</p>
+</li>
+<li><strong>2D 纵条纹重排（<code>GROUP_M = 8</code>）或 Z-order / Hilbert 曲线</strong>（$64$ 个 CTA 聚拢为 $g_m = 8$ 行 × $g_n = 8$ 列方阵）：
 <ul>
-<li><strong>Split-K</strong>：沿 $K$ 维切分归约任务，成倍增加并发 CTA 数目，最后通过一次轻量级归约内核或原子加合并结果；</li>
-<li><strong>Stream-K</strong>：将所有输出瓦片的全部 $K$ 维迭代打散为均匀的工作片，精确平摊给全部 84 个 SM，把多波次尾效应压至几乎为零。</li>
+<li>独立数据带总数：$8 + 8 = \mathbf{16}$ 条。</li>
+<li>一般地，对于并发窗口内 $W = g_m \cdot g_n$ 个 CTA，由均值不等式（AM-GM）：
+\[g_m + g_n \ge 2\sqrt{g_m g_n} = 2\sqrt{W}\]
+当且仅当 $g_m = g_n = \sqrt{W}$ 时，每个并发窗口消耗的全局显存独立条带最少。</li>
+<li>相比行优先，$34 / 16 = \mathbf{2.125\times}$ 的 L2 复用率提升直接削减了 DRAM 流量与长尾停顿。</li>
+</ul>
+</li>
+</ul>
+<h3 id="64-sass-级指令调度寄存器-bank-conflict-与-ffmareuse">6.4 SASS 级指令调度、寄存器 Bank Conflict 与 <code>FFMA.reuse</code></h3>
+<p>Ampere 单 SM 的每个子核拥有 <strong>16,384 个 32-bit 寄存器</strong>，在物理 SRAM 上划分为多个 <strong>Register Bank</strong>。由于单条 <code>FFMA Rd, Ra, Rb, Rc</code> 需要在一拍内同时读取 3 个源操作数，若 <code>Ra</code>、<code>Rb</code>、<code>Rc</code> 落在同一寄存器 Bank，硬件就会被迫拆拍插入空泡（Register Bank Conflict）。</p>
+<p>cuBLAS 的汇编级 SASS 内核在此做了两项手工微调：</p>
+<ol>
+<li><strong>累加器寄存器交错编号</strong>：严格错开 <code>regM</code>、<code>regN</code> 与 <code>threadResults</code> 所在的物理寄存器 Bank 模数，避免三源操作数同周期撞 Bank；</li>
+<li><strong>激活 Operand Reuse Cache（SASS 中的 <code>.reuse</code> 修饰位）</strong>：每个操作数输入端口配有一个小型 <strong>Operand Reuse Cache</strong>。在外积内循环固定 <code>regM[i]</code> 并依次乘以 <code>regN[0..TN-1]</code> 时，指令标注 <code>FFMA R24, R8.reuse, R16, R24</code> 后，<code>R8</code> 只需从物理寄存器文件读取一次，后续 3–7 次乘法直接命中 Reuse Cache，既消除寄存器 Bank 读冲突，又大幅降低寄存器堆动态功耗。</li>
+</ol>
+<h3 id="65-split-k-与-stream-k消除非方阵与尾波量化wave-quantization">6.5 Split-K 与 Stream-K：消除非方阵与尾波量化（Wave Quantization）</h3>
+<p>当 $M, N$ 较小或矩阵呈瘦长形态（$K \gg M, N$）时，2D 输出网格的 CTA 总数可能小于 84 个 SM，或在最后一个波次（Tail Wave）仅剩少量 SM 工作、其余 SM 空转：</p>
+<ul>
+<li><strong>Split-K</strong>：将归约维 $K$ 切分为 $S$ 段并发给更多 CTA，最后经轻量级归约核或原子加汇总；</li>
+<li><strong>Stream-K</strong>：将全部输出瓦片的全部 $K$ 维 MAC 迭代打散为均匀工作片，精确均分至全部 84 个 SM，使每个 SM 几乎在同一拍完工，将 Wave Quantization 损耗压至近乎为零。</li>
 </ul>
 <hr>
-<h2 id="突破-simt-天花板从-tensor-core-mma-到-hopper-tma-wgmma-与-blackwell-tmem">突破 SIMT 天花板：从 Tensor Core MMA 到 Hopper TMA / WGMMA 与 Blackwell TMEM</h2>
-<p>到此为止，整本工作日志优化的都是运行在 <strong>FP32 CUDA Cores（SIMT 流水线）</strong> 上的单精度 <code>SGEMM</code>。在现代 AI 与高性能计算 GPU 上，真正的算力主体已经全面转向 <strong>Tensor Core（矩阵乘加专用单元）</strong>，每一代新架构都在用硬件原语直接解决我们在 K1–K12 中亲手踩过的痛点：</p>
+<h2 id="7-突破-simt-天花板ampere-mma-hopper-tma-wgmma-blackwell-tmem">7. 突破 SIMT 天花板：Ampere MMA → Hopper TMA / WGMMA → Blackwell TMEM</h2>
+<p>至此，全部 12 个内核压榨的都是 <strong>FP32 SIMT CUDA Core</strong>。现代 GPU 的矩阵算力主体已经全面迁移至专用 <strong>Tensor Core</strong>，而每一代新架构的核心硬件特性，恰恰都在用硅片原语直接根治我们在 K1–K12 中亲手踩过的工程瓶颈：</p>
 <div class="table-wrap"><table>
 <thead>
 <tr>
-<th style="text-align:left">硬件代际与代表芯片</th>
+<th style="text-align:left">硬件代际与代表 GPU</th>
 <th style="text-align:left">矩阵核心指令</th>
-<th style="text-align:left">峰值算力跃迁（相对同卡 FP32 SIMT）</th>
-<th style="text-align:left">针对 K11 / K12 痛点的硬件级革命</th>
+<th style="text-align:left">相对同卡 FP32 SIMT 算力跃迁</th>
+<th style="text-align:left">针对 K11 / K12 痛点的硬件级演进</th>
 </tr>
 </thead>
 <tbody>
 <tr>
-<td style="text-align:left"><strong>Ampere（<code>sm_80</code>/<code>sm_86</code>）</strong><br>RTX A6000 / A100</td>
-<td style="text-align:left"><code>mma.sync</code>（SASS <code>HMMA</code>）<br>Warp 级同步矩阵指令</td>
+<td style="text-align:left"><strong>Ampere（<code>sm_80</code> / <code>sm_86</code>）</strong><br>RTX A6000 / A100</td>
+<td style="text-align:left"><code>mma.sync</code>（SASS <code>HMMA</code>）<br>Warp 级同步矩阵乘加</td>
 <td style="text-align:left"><strong>4×（TF32）</strong> ~155 TFLOP/s<br><strong>8×（FP16/BF16）</strong> ~310 TFLOP/s</td>
-<td style="text-align:left">引入 <code>cp.async</code>（<code>LDGSTS</code>）绕过 RF，引入 <code>ldmatrix</code> 硬件级 SMEM 矩阵加载与转置</td>
+<td style="text-align:left">引入 <strong><code>cp.async</code>（<code>LDGSTS</code>）</strong> 绕过 RF；引入 <strong><code>ldmatrix.trans</code></strong> 硬件级 SMEM 矩阵加载与零开销转置</td>
 </tr>
 <tr>
 <td style="text-align:left"><strong>Hopper（<code>sm_90</code>）</strong><br>H100 SXM5</td>
@@ -293,85 +487,112 @@ cuda::<span class="hljs-built_in">memcpy_async</span>(&amp;Bs[(innerRowB + offse
 <td style="text-align:left"><strong>Blackwell（<code>sm_100</code>）</strong><br>B200</td>
 <td style="text-align:left"><code>tcgen05.mma</code>（UMMA）<br>单线程发射异步矩阵指令 + 2-CTA 协同</td>
 <td style="text-align:left"><strong>~2.25× H100（FP16）</strong> ~2,250 TFLOP/s<br><strong>FP4</strong> ~9,000 TFLOP/s</td>
-<td style="text-align:left">新增专用片上 <strong>TMEM（Tensor Memory）</strong> 存放累加器，彻底解放通用寄存器文件</td>
+<td style="text-align:left">新增专用片上 <strong>TMEM（Tensor Memory）</strong> 存放累加器，彻底解耦矩阵计算与通用寄存器文件（RF）</td>
 </tr>
 </tbody>
 </table></div>
-<div class="callout announce"><p><strong>跨越时空的设计回响——Kernel 11 如何在 Hopper 上真正“复活”？</strong></p>
-<p>回头再看 Simon Boehm 在本文开头“Work in Progress: Kernel 11”中留下的那句前瞻判断：</p>
+<p>在下方 Roofline 计算器中做一组跨代对比实验：先设定 RTX A6000（<code>30.9 TFLOP/s</code>, <code>768 GB/s</code>, 拐点 <code>40.2 FLOP/B</code>），再拉高至接近 H100 FP32 规格（<code>67.0 TFLOP/s</code>, <code>3350 GB/s</code>, 拐点 <code>20.0 FLOP/B</code>），随后把矩阵尺寸 <code>M=N=K</code> 拖低至 <code>256</code> 观察何时滑入 <strong>Memory-Bound</strong>。想象将峰值进一步放大到 Tensor Core 的 <code>989 TFLOP/s</code>（拐点跃升至 <strong>295 FLOP/B</strong>！）——这正是为何 Tensor Core 时代对大块分块、TMA 异步流水与 L2 复用的渴求远比 FP32 SIMT 时代更为极端：</p>
+<div class="interactive-widget" data-widget="sgemm-roofline"></div>
+<div class="intuition-box">
+<div class="box-label">跨代设计闭环 · Kernel 11 的 Warp Specialization 如何在 Hopper 上真正“复活”？</div>
+<p>回到 Simon Boehm 在原文“Work in Progress: Kernel 11”留下的前瞻洞察：</p>
 <blockquote>
 <p>“在 Hopper 架构中，NVIDIA 引入了面向 Warp 专业化的新指令，允许部分 Warp 使用比其他 Warp 更少的寄存器。将这种机制与直接从 GMEM 加载到 SMEM 的专用指令结合起来，能够显著缓解寄存器压力。”</p>
 </blockquote>
-<p>在 Ampere 上，Kernel 11 尝试把线程块劈成两半做生产/消费分工之所以惨败，正是因为：（1）所有线程共享同样的寄存器配额（~180 regs/thread）；（2）加载路径仍需占满 4 个 Warp 跑 <code>LDG</code>+<code>STS</code> 地址计算；（3）消费端必须等另一半一起算矩阵 <code>C</code>。</p>
-<p>而在 <strong>Hopper（CUTLASS 3.x Ping-Pong / Cooperative GEMM）</strong> 上，这一思想被硬件完美闭环：</p>
+<p>在 Ampere 上，Kernel 11 尝试把线程块对半拆分做生产/消费分工之所以暴跌 20.7%，根源在于：（1）同一内核内所有线程被迫分配相同的寄存器并集（~180 regs/thread）；（2）加载路径仍需占满 4 个 Warp 执行地址算术与 <code>LDG</code>+<code>STS</code>；（3）生产 Warp 也要参与计算，引发三阶段串行屏障墙。</p>
+<p>而在 <strong>Hopper（CUTLASS 3.x Ping-Pong / Cooperative GEMM）</strong> 中，三个硬件原语让该架构彻底闭环：</p>
 <ol>
-<li><strong>Producer Warpgroup（仅 1 个 Warp 甚至单线程）</strong>：调用 <code>setmaxnreg.dec</code> 主动将自身寄存器配额压低到 <strong>24–40 个/线程</strong>，仅负责循环发射 <strong>TMA（<code>cp.async.bulk.tensor</code>）</strong> 异步块传输——硬件 TMA 引擎自动完成边界越界填零、多维坐标步进与 SMEM Swizzle，几乎不消耗 SM 计算资源！</li>
-<li><strong>Consumer Warpgroups（2 个 Warpgroup = 8 个 Warp）</strong>：调用 <code>setmaxnreg.inc</code> 接管省下来的全部寄存器（提升至 <strong>232–240 个/线程</strong>），全心全意执行 <code>wgmma.mma_async</code>——而且 WGMMA 的矩阵 B（甚至 A）直接从 SMEM 喂给 Tensor Core，无需先加载进寄存器文件！</li>
-<li><strong>异步环形 <code>mbarrier</code> 握手</strong>：Producer 与 Consumer 之间通过多级环形 SMEM 槽位与硬件 <code>mbarrier</code> 解耦，彻底消灭了 Kernel 11 的三阶段串行墙与半块闲置。</li>
+<li><strong>Producer Warpgroup（仅需 1 个 Warp 甚至单线程）</strong>：执行 <code>setmaxnreg.dec</code> 将自身寄存器配额主动下调至 <strong>24–40 个/线程</strong>，循环发射 <strong>TMA（<code>cp.async.bulk.tensor</code>）</strong> 异步张量拷贝——硬件 TMA 引擎自动完成边界越界填零、多维坐标步进与 SMEM XOR Swizzle，几乎不占 SM 算力；</li>
+<li><strong>Consumer Warpgroups（2 个 Warpgroup = 8 个 Warp）</strong>：执行 <code>setmaxnreg.inc</code> 接管省出的全部寄存器（升至 <strong>232–240 个/线程</strong>），专注执行 <code>wgmma.mma_async</code>——且 WGMMA 可直接从 SMEM 喂入矩阵 B（乃至矩阵 A），大幅降低寄存器文件吞吐压力；</li>
+<li><strong>异步环形 <code>mbarrier</code> 解耦</strong>：Producer 与 Consumer 通过多级环形槽位上的硬件 <code>mbarrier</code> 握手，彻底消灭了 Kernel 11 的半块闲置与三阶段串行墙。</li>
 </ol>
 </div>
 <hr>
-<h2 id="全书复盘幂律优化曲线与-gpu-底层进阶路线图">全书复盘：幂律优化曲线与 GPU 底层进阶路线图</h2>
-<p>回顾这十二章从 <strong>309.0 GFLOP/s（1.3% cuBLAS）</strong> 到 <strong>21,779.3 GFLOP/s（93.7% cuBLAS）</strong> 再到 <strong>双缓冲与现代架构演进</strong> 的完整征程，我们亲眼见证了性能工程中最经典的<strong>幂律法则（Power Law）</strong>：</p>
+<h2 id="8-全书复盘幂律优化曲线与-gpu-底层进阶路线图">8. 全书复盘：幂律优化曲线与 GPU 底层进阶路线图</h2>
+<p>纵观从 <a href="../k1-naive/">Kernel 1</a>（<strong>309.0 GFLOP/s，1.3% cuBLAS</strong>）到 <a href="../k10-warptiling/">Kernel 10</a>（<strong>21,779.3 GFLOP/s，93.7% cuBLAS</strong>），再到 <a href="../k11-double-buffering/">Kernel 11</a> 与 Kernel 12 的流水线探索，整个优化轨迹精确印证了性能工程的<strong>幂律法则（Power Law）</strong>——正如 Simon Boehm 所总结的：前 6 个内核仅用<strong>两个周末</strong>便拿下近 <strong>80%</strong> 峰值算力，随后用<strong>四个周末</strong>通过自动调优与 Warptiling 推至 <strong>94%</strong>，而最后 6% 的收益递减最为剧烈，直指特定微架构的 SASS 调度与多级流水微调。</p>
 <div class="table-wrap"><table>
 <thead>
 <tr>
-<th style="text-align:left">阶段</th>
-<th style="text-align:left">核心内核与技术</th>
-<th style="text-align:left">性能跃迁（4096×4096, A6000）</th>
+<th style="text-align:left">演进阶段</th>
+<th style="text-align:left">核心内核与跳转</th>
+<th style="text-align:left">4096³ 性能跃迁（RTX A6000）</th>
 <th style="text-align:left">相对 cuBLAS</th>
-<th style="text-align:left">核心硬件瓶颈突破</th>
+<th style="text-align:left">击穿的硬件瓶颈</th>
 </tr>
 </thead>
 <tbody>
 <tr>
-<td style="text-align:left"><strong>基线与显存优化</strong></td>
-<td style="text-align:left">K1 Naive $\rightarrow$ K2 合并访存 $\rightarrow$ K3 SMEM 分块</td>
-<td style="text-align:left"><code>309</code> $\rightarrow$ <code>1,986</code> $\rightarrow$ <code>2,980 GFLOP/s</code></td>
-<td style="text-align:left">1.3% $\rightarrow$ 12.8%</td>
-<td style="text-align:left">修复 32B/128B 缓存行合并，引入片上 SRAM 复用</td>
+<td style="text-align:left"><strong>基线与显存合并</strong></td>
+<td style="text-align:left"><a href="../k1-naive/">K1 Naive</a> → <a href="../k2-coalescing/">K2 Coalescing</a> → <a href="../k3-smem-blocking/">K3 SMEM</a></td>
+<td style="text-align:left"><code>309.0</code> → <code>1,986.5</code> → <code>2,980.3 GFLOP/s</code></td>
+<td style="text-align:left"><code>1.3%</code> → <code>12.8%</code></td>
+<td style="text-align:left">修复非合并 32B/128B 缓存行访存，建立片上 SRAM 块复用</td>
 </tr>
 <tr>
 <td style="text-align:left"><strong>寄存器复用与向量化</strong></td>
-<td style="text-align:left">K4 1D 分块 $\rightarrow$ K5 2D 外积 $\rightarrow$ K6 <code>float4</code> 向量化</td>
-<td style="text-align:left"><code>8,475</code> $\rightarrow$ <code>15,972</code> $\rightarrow$ <code>18,237 GFLOP/s</code></td>
-<td style="text-align:left">36.5% $\rightarrow$ <strong>78.4%</strong></td>
-<td style="text-align:left">指数级拉升 SMEM 算术强度，击破 MIO Stall，启用 <code>LDG.E.128</code>/<code>LDS.128</code></td>
+<td style="text-align:left"><a href="../k4-1d-blocktiling/">K4 1D</a> → <a href="../k5-2d-blocktiling/">K5 2D</a> → <a href="../k6-vectorize/">K6 Vectorize</a></td>
+<td style="text-align:left"><code>8,474.7</code> → <code>15,971.7</code> → <code>18,237.3 GFLOP/s</code></td>
+<td style="text-align:left"><code>36.5%</code> → <strong><code>78.4%</code></strong></td>
+<td style="text-align:left">拉升 SMEM 算术强度，缓解 MIO Stall，启用 <code>LDG.E.128</code> / <code>LDS.128</code></td>
 </tr>
 <tr>
-<td style="text-align:left"><strong>精细化调优与层级对齐</strong></td>
-<td style="text-align:left">K7/K8 Bank 实测 $\rightarrow$ K9 自动调优 $\rightarrow$ K10 Warptiling</td>
-<td style="text-align:left"><code>16,213</code>/<code>16,459</code> $\rightarrow$ <code>19,721</code> $\rightarrow$ <code>21,779 GFLOP/s</code></td>
-<td style="text-align:left">69.7% $\rightarrow$ <strong>93.7%</strong></td>
-<td style="text-align:left">打破“唯 Bank Conflict 论”迷思，对齐 Block $\rightarrow$ Warp $\rightarrow$ Thread 三级局部性</td>
+<td style="text-align:left"><strong>Bank 实证与三级分块</strong></td>
+<td style="text-align:left"><a href="../k7-bank-conflicts/">K7</a> / <a href="../k8-bank-extra-col/">K8</a> → <a href="../k9-autotuning/">K9 Autotune</a> → <a href="../k10-warptiling/">K10 Warptiling</a></td>
+<td style="text-align:left"><code>16,213.4</code> / <code>16,459.2</code> → <code>19,721.0</code> → <code>21,779.3 GFLOP/s</code></td>
+<td style="text-align:left"><code>69.7%</code> → <strong><code>93.7%</code></strong></td>
+<td style="text-align:left">证伪“唯 Bank Conflict 论”，对齐 Block → Warp → Thread 三级硬件并行</td>
 </tr>
 <tr>
-<td style="text-align:left"><strong>流水线前沿与范式跃迁</strong></td>
-<td style="text-align:left">K11/K12 双缓冲 $\rightarrow$ CUTLASS / Tensor Core / TMA / WGMMA</td>
-<td style="text-align:left"><code>17,278</code>（K11） $\rightarrow$ <code>23,250</code>（cuBLAS FP32） $\rightarrow$ 150–2000+ TFLOP/s</td>
-<td style="text-align:left">74.3% $\rightarrow$ 100% $\rightarrow$ 跨代跃迁</td>
-<td style="text-align:left">多级 <code>cp.async</code> + RF 流水、XOR Swizzle、Warp Specialization、Tensor Core</td>
+<td style="text-align:left"><strong>异步流水与跨代跃迁</strong></td>
+<td style="text-align:left"><a href="../k11-double-buffering/">K11</a> / K12 → CUTLASS / cuBLAS / Tensor Core</td>
+<td style="text-align:left"><code>17,278.3</code>（K11）→ <code>23,249.6</code>（cuBLAS）→ 155–9,000 TFLOP/s</td>
+<td style="text-align:left"><code>74.3%</code> → <code>100%</code> → 跨代</td>
+<td style="text-align:left">多级 <code>cp.async</code> + RF 双缓冲、XOR Swizzle、Warp Specialization、TMA / WGMMA / TMEM</td>
 </tr>
 </tbody>
 </table></div>
-<p>正如 Simon Boehm 所总结的：前 6 个内核仅用两个周末就拿下了近 <strong>80%</strong> 的峰值性能，随后用四个周末把性能从 80% 推向 <strong>94%</strong>；而最后 6% 往往涉及特定架构的 SASS 调度与多级流水微调。更重要的是——<strong>亲手画清数据在 GMEM、L2、SMEM、Register File 与 Warp Scheduler 之间的每一条流动路径，远比死记硬背优化口诀更有价值</strong>。</p>
-<h3 id="推荐进阶路线图结合原文延伸资料">推荐进阶路线图（结合原文延伸资料）</h3>
+<div class="takeaway">
+<p><strong>全书核心工程方法论</strong>：背诵“加共享内存”“消 Bank Conflict”“开双缓冲”等孤立口诀极易引发负优化（如 K7、K8、K11 所示）。真正决定内核上限的，是对数据在 <strong>GMEM → L2 → SMEM → Register File → Warp Scheduler → FP32/Tensor Pipe</strong> 每一跳上的字节粒度、指令发射率、Bank 映射与资源占用的定量建模——并在每次修改后用 Nsight Compute 的 Roofline 与 Warp Stall Breakdown 闭环验证。</p>
+</div>
+<details class="problem-details"><summary>工程自测：围绕 Kernel 12 与现代 GEMM 流水线的 3 道深度检验题</summary><div class="details-body"><p><strong>Q1：如果保持 Kernel 12 的 <code>BM = 128, BK = 16</code> 不变，仅把矩阵 A 的 <code>loadFromGmem</code> 改为不转置的 16B <code>cp.async.cg</code>（按 <code>As[row * BK + col]</code> 存储），会带来什么新问题？怎么解决？</strong></p>
+<ul>
+<li><strong>答</strong>：写入 <code>As</code> 阶段立刻恢复 16B 连续对齐，指令条数减少 4 倍且开启 L1 旁路（<code>cp.async.cg</code>），写冲突消失。但在 <code>processFromSmem</code> 阶段，同一线程读取同一 <code>dotIdx</code> 列的 <code>TM = 8</code> 个元素时，地址跨度变为 <code>BK = 16</code> 个 <code>float</code>（不再连续），<strong>无法合并为 <code>LDS.128</code></strong>，且同一 Warp 内跨行访问相同列会触发严重的 <strong>SMEM 读 Bank Conflict</strong>（<code>BK = 16</code> 导致每 2 行即回到同一 Bank，产生 4-way/8-way 读冲突）。</li>
+<li><strong>正解</strong>：写入时采用 <strong>16B <code>cp.async.cg</code> + XOR Swizzle</strong> 消除列向 Bank 冲突；在 SIMT FP32 场景下配合 <code>BK</code> 维向量化外积或小粒度标量无冲突读取，在 Tensor Core 场景下则直接用 <strong><code>ldmatrix.sync.aligned.m8n8.x4.trans</code></strong> 一条指令完成 SMEM → RF 的无冲突硬件转置加载。</li>
+</ul>
+<p><strong>Q2：在 CUTLASS 的 $S$ 级环形流水线中，为什么至少需要 $S \ge 3$ 才能把主循环内的 <code>__syncthreads()</code> 压到每步 1 次？如果 $S = 2$ 会怎样？</strong></p>
+<ul>
+<li><strong>答</strong>：设某轮主循环刚在 <code>__syncthreads()</code> 之后发射新加载到槽位 <code>write_slot</code>，同时读取 <code>read_slot</code>。要保证写 <code>write_slot</code> 不与上轮未结束的读取冲突，只需 <code>write_slot</code> 不是刚在<strong>本轮之前那一轮</strong>被读取的槽位；但如果 $S = 2$，只有 0 和 1 两个槽位——当前读槽位 0，那么下一个要写的必定是槽位 1，而槽位 1 恰好是在前一轮被读的（这没问题，有 <code>__syncthreads()</code> 隔开），<strong>真正的矛盾在于 <code>wait_group</code></strong>：若在 Prologue 提前发了 2 组（填满 0 和 1），则循环内就没有空闲槽位可发 <code>Tile 2</code>；若 Prologue 只发了 1 组（槽位 0），循环内发 <code>Tile 1</code>（槽位 1）后立即 <code>wait_group&lt;1&gt;</code> 并计算槽位 0，此时在计算槽位 0 结束、准备向槽位 0 写 <code>Tile 2</code> 之前，仍必须再做一次同步确保全块读完槽位 0，结果回退成 2 次同步。当 $S = 3$ 时，槽位 <code>0</code>（正在算）、槽位 <code>1</code>（在飞中）、槽位 <code>2</code>（刚空闲可写）三者严格分离，仅需单次 <code>__syncthreads()</code> 即可同时充当“消费就绪栅栏”与“旧槽位释放栅栏”。</li>
+</ul>
+<p><strong>Q3：在 RTX A6000 上，若 <code>BM = BN = 128, BK = 16</code>，把流水级数从双缓冲（$S = 2$）扩到 3 级（$S = 3$）或 4 级（$S = 4$），SMEM 占用会触碰什么硬边界？</strong></p>
+<ul>
+<li><strong>答</strong>：单级 SMEM 为 $(128 \times 16 + 16 \times 128) \times 4\text{ B} = 16\text{ KB}$。
+<ul>
+<li>$S = 2$：32 KB/Block，静态声明合法，100 KB SMEM 下最多 3 Blocks/SM；</li>
+<li>$S = 3$：48 KB/Block，刚好卡在静态上限 48 KB 上，100 KB SMEM 下最多 2 Blocks/SM（刚好匹配寄存器上限的 2 Blocks/SM，无 Occupancy 损失！）；</li>
+<li>$S = 4$：64 KB/Block，<strong>超过 48 KB 默认静态上限</strong>，必须改用 <code>extern __shared__</code> 动态共享内存并通过 <code>cudaFuncSetAttribute(..., cudaFuncAttributeMaxDynamicSharedMemorySize, 65536)</code> 显式申请 Opt-in；且在 GA102 的 100 KB SMEM 上会被锁死为 $\lfloor 100 / 64 \rfloor = \mathbf{1\text{ Block/SM}}$（而在 A100 的 164 KB SMEM 上仍可放 2 Blocks/SM）。这也是为何 $S = 3$ 往往是 GA102 的最优点，而 A100 / H100 常选 $S = 4\text{–}5$。</li>
+</ul>
+</li>
+</ul>
+</div></details>
+<h3 id="进阶参考资料与源码路线图">进阶参考资料与源码路线图</h3>
 <ol>
-<li><strong>夯实 CUDA 硬件模型与性能剖析（Profiling）</strong>：
+<li><strong>官方文档与 GPU 延迟隐藏理论</strong>
 <ul>
-<li>通读 <a href="https://docs.nvidia.com/cuda/cuda-c-programming-guide/index.html">CUDA C++ Programming Guide</a>、<a href="https://docs.nvidia.com/cuda/cuda-c-best-practices-guide">Best Practices Guide</a> 与 <a href="https://docs.nvidia.com/nsight-compute/ProfilingGuide/index.html">Nsight Compute Kernel Profiling Guide</a>，养成每次改代码先看 Roofline 与 Warp Stall Breakdown 的习惯。</li>
-<li>精读 Vasily Volkov 的经典博士论文 <a href="https://www2.eecs.berkeley.edu/Pubs/TechRpts/2016/EECS-2016-143.pdf"><em>Understanding Latency Hiding on GPUs</em></a>（结合现代 <a href="https://developer.nvidia.com/blog/using-cuda-warp-level-primitives/">Warp-Level Primitives</a>），以及 Onur Mutlu 的异构计算体系结构课程。</li>
+<li><a href="https://docs.nvidia.com/cuda/cuda-c-programming-guide/index.html">CUDA C++ Programming Guide</a>、<a href="https://docs.nvidia.com/cuda/cuda-c-best-practices-guide">CUDA C++ Best Practices Guide</a> 与 <a href="https://docs.nvidia.com/nsight-compute/ProfilingGuide/index.html">Nsight Compute Kernel Profiling Guide</a>：查清 L1/L2 缓存策略、异步屏障语义与每类 Warp Stall 指标的硬件定义。</li>
+<li>Vasily Volkov 博士论文 <a href="https://www2.eecs.berkeley.edu/Pubs/TechRpts/2016/EECS-2016-143.pdf"><em>Understanding Latency Hiding on GPUs</em></a>（配合现代 <a href="https://developer.nvidia.com/blog/using-cuda-warp-level-primitives/">Using CUDA Warp-Level Primitives</a>），以及 Onur Mutlu（ETH Zürich）的 <em>Computer Architecture</em> 与 <em>Acceleration on Heterogeneous Systems</em> 公开课。</li>
+<li>Lei Mao 技术博客（CUDA 错误处理、异步拷贝与 Tensor Core 工程实践）与基准脚手架源项目 <a href="https://github.com/wangzyon/NVIDIA_SGEMM_PRACTICE">wangzyon/NVIDIA_SGEMM_PRACTICE</a>。</li>
 </ul>
 </li>
-<li><strong>直面底层指令集（PTX 与 SASS）</strong>：
+<li><strong>PTX / SASS 反汇编与微架构实证工具</strong>
 <ul>
-<li>借助 <a href="https://godbolt.org/">Godbolt.org</a> 与 <code>cuobjdump --dump-sass</code> / <code>nvdisasm</code> 对照每一行 CUDA C++ 与生成的 <code>LDG.E.128</code>、<code>LDGSTS</code>、<code>LDS.128</code>、<code>FFMA.reuse</code> 指令；进一步可参考 <a href="https://docs.nvidia.com/cuda/cuda-binary-utilities/index.html">CUDA Binary Utilities</a> 与开源 SASS 汇编器 <a href="https://github.com/daadaada/turingas">turingas</a>。</li>
+<li><a href="https://godbolt.org/">Godbolt.org</a> 与 <code>cuobjdump --dump-sass</code> / <code>nvdisasm</code>（参考 <a href="https://docs.nvidia.com/cuda/cuda-binary-utilities/index.html">CUDA Binary Utilities</a>）：逐行核对 <code>LDG.E.128</code>、<code>LDGSTS</code>、<code>LDS.128</code> 与 <code>FFMA.reuse</code> 的真实生成结果。</li>
+<li>开源 SASS 汇编器 <a href="https://github.com/daadaada/turingas">Da Yan / turingas</a>：研究寄存器 Bank 调度与手写汇编级 SGEMM 细节。</li>
 </ul>
 </li>
-<li><strong>研读工业级开源算子库（CUTLASS / CuTe / Triton）</strong>：
+<li><strong>工业级开源算子库源码</strong>
 <ul>
-<li>深入阅读 <a href="https://github.com/NVIDIA/cutlass">NVIDIA CUTLASS</a> 的 <a href="https://github.com/NVIDIA/cutlass/blob/master/media/docs/efficient_gemm.md#pipelining">Efficient GEMM 文档</a> 与 <strong>CuTe Layout Algebra（布局代数）</strong>，理解现代库如何用统一的数学抽象描述 Tiling、Swizzling、TMA 与 WGMMA；</li>
-<li>通过查看 <a href="https://github.com/openai/triton">Triton</a> 编译生成的 PTX 与 TTGIR，对照编译器自动生成的软件流水线与手写 CUDA 内核的异同。</li>
+<li><a href="https://github.com/NVIDIA/cutlass">NVIDIA CUTLASS</a> 及其 <a href="https://github.com/NVIDIA/cutlass/blob/master/media/docs/efficient_gemm.md#pipelining">Efficient GEMM 文档（Pipelining）</a>、<a href="https://developer.nvidia.com/blog/cutlass-linear-algebra-cuda/">CUTLASS 官方技术博客</a> 与 <strong>CuTe Layout Algebra</strong>（用统一代数抽象刻画 Tiling、XOR Swizzle、TMA 与 WGMMA）。</li>
+<li><a href="https://github.com/microsoft/onnxruntime">ONNX Runtime CUDA Provider</a>（高可读性的生产级 CUDA 算子实现）与 <a href="https://github.com/openai/triton">OpenAI Triton</a>（对照其编译生成的 TTGIR 与 PTX 软件流水线）。</li>
 </ul>
 </li>
 </ol>
@@ -382,7 +603,7 @@ cuda::<span class="hljs-built_in">memcpy_async</span>(&amp;Bs[(innerRowB + offse
         <div></div>
       </nav>
     </main>
-    <aside class="toc-sidebar" aria-label="本页目录"><div class="toc-title">本页目录</div><ul class="toc-list"><li class="toc-h2"><a href="#1-kernel-12-深潜ampere-cpasync-与双-cudabarrier-异步软件流水">1. Kernel 12 深潜：Ampere cp.async 与双 cuda::barrier 异步软件流水</a></li><li class="toc-h3"><a href="#1-硬件数据通路跃升从-ldgsts-到-cpasyncldgsts">1. 硬件数据通路跃升：从 LDG+STS 到 cp.async（LDGSTS）</a></li><li class="toc-h3"><a href="#2-全块协同的两级流水线状态机">2. 全块协同的两级流水线状态机</a></li><li class="toc-h3"><a href="#3-kernel-12-尚未根除的三处微架构短板">3. Kernel 12 尚未根除的三处微架构短板</a></li><li class="toc-h2"><a href="#全景横向对比k10-vs-k11-vs-k12-vs-cutlass-cublas">全景横向对比：K10 vs K11 vs K12 vs CUTLASS / cuBLAS</a></li><li class="toc-h2"><a href="#收割最后-6937-rightarrow-100-cublas工业级-simt-sgemm-的五把手术刀">收割最后 6%（93.7% $\rightarrow$ 100% cuBLAS）：工业级 SIMT SGEMM 的五把手术刀</a></li><li class="toc-h3"><a href="#1-两级软件流水线gmem-rightarrow-smem-smem-rightarrow-rf">1. 两级软件流水线（GMEM $\rightarrow$ SMEM + SMEM $\rightarrow$ RF）</a></li><li class="toc-h3"><a href="#2-smem-xor-swizzle鱼与熊掌兼得的无冲突布局">2. SMEM XOR Swizzle：鱼与熊掌兼得的无冲突布局</a></li><li class="toc-h3"><a href="#3-cta-光栅化重排threadblock-swizzling提升-l2-缓存命中率">3. CTA 光栅化重排（Threadblock Swizzling）提升 L2 缓存命中率</a></li><li class="toc-h3"><a href="#4-sass-级指令调度与寄存器-bank-conflictffmareuse">4. SASS 级指令调度与寄存器 Bank Conflict（FFMA.reuse）</a></li><li class="toc-h3"><a href="#5-split-k-与-stream-k治理非方阵与-wave-quantization">5. Split-K 与 Stream-K：治理非方阵与 Wave Quantization</a></li><li class="toc-h2"><a href="#突破-simt-天花板从-tensor-core-mma-到-hopper-tma-wgmma-与-blackwell-tmem">突破 SIMT 天花板：从 Tensor Core MMA 到 Hopper TMA / WGMMA 与 Blackwell TMEM</a></li><li class="toc-h2"><a href="#全书复盘幂律优化曲线与-gpu-底层进阶路线图">全书复盘：幂律优化曲线与 GPU 底层进阶路线图</a></li><li class="toc-h3"><a href="#推荐进阶路线图结合原文延伸资料">推荐进阶路线图（结合原文延伸资料）</a></li></ul></aside>
+    <aside class="toc-sidebar" aria-label="本页目录"><div class="toc-title">本页目录</div><ul class="toc-list"><li class="toc-h2"><a href="#1-硬件数据通路跃迁从-ldg-sts-到-cpasyncldgsts">1. 硬件数据通路跃迁：从 LDG + STS 到 cp.async（LDGSTS）</a></li><li class="toc-h2"><a href="#2-kernel-12-几何配置资源账本与算术强度推导">2. Kernel 12 几何配置、资源账本与算术强度推导</a></li><li class="toc-h3"><a href="#21-双缓冲-smem-与寄存器占用率rtx-a6000-ga102">2.1 双缓冲 SMEM 与寄存器占用率（RTX A6000, GA102）</a></li><li class="toc-h2"><a href="#3-全块协同两级流水线状态机与源码逐段剖析">3. 全块协同两级流水线状态机与源码逐段剖析</a></li><li class="toc-h3"><a href="#31-循环边界与尾部-syncthreads-的必要性证明">3.1 循环边界与尾部 __syncthreads() 的必要性证明</a></li><li class="toc-h2"><a href="#4-逐行解剖kernel-12-尚未根除的三处微架构短板">4. 逐行解剖：Kernel 12 尚未根除的三处微架构短板</a></li><li class="toc-h3"><a href="#短板一最致命矩阵-a-实时转置击碎-16b-cpasynccg并引发-4-way-写-bank-conflict">短板一（最致命）：矩阵 A 实时转置击碎 16B cp.async.cg，并引发 4-way 写 Bank Conflict</a></li><li class="toc-h3"><a href="#短板二每轮承担-mbarrier-syncthreads-双重同步开销">短板二：每轮承担 mbarrier + __syncthreads() 双重同步开销</a></li><li class="toc-h3"><a href="#短板三缺失内层-smem-register-file-寄存器双缓冲">短板三：缺失内层 SMEM → Register File 寄存器双缓冲</a></li><li class="toc-h2"><a href="#5-全景横向对比k10-vs-k11-vs-k12-vs-cutlass-cublas">5. 全景横向对比：K10 vs K11 vs K12 vs CUTLASS / cuBLAS</a></li><li class="toc-h2"><a href="#6-收割最后-63937-100-cublas五把微架构手术刀">6. 收割最后 6.3%（93.7% → 100% cuBLAS）：五把微架构手术刀</a></li><li class="toc-h3"><a href="#61-两级软件流水线外层-s-stage-环形缓冲-内层寄存器-ping-pong">6.1 两级软件流水线（外层 $S$-Stage 环形缓冲 + 内层寄存器 Ping-Pong）</a></li><li class="toc-h3"><a href="#62-smem-xor-swizzle零额外字节兼得-16b-对齐与-0-way-bank-conflict">6.2 SMEM XOR Swizzle：零额外字节兼得 16B 对齐与 0-way Bank Conflict</a></li><li class="toc-h3"><a href="#63-cta-光栅化重排threadblock-swizzling与-l2-复用率推导">6.3 CTA 光栅化重排（Threadblock Swizzling）与 L2 复用率推导</a></li><li class="toc-h3"><a href="#64-sass-级指令调度寄存器-bank-conflict-与-ffmareuse">6.4 SASS 级指令调度、寄存器 Bank Conflict 与 FFMA.reuse</a></li><li class="toc-h3"><a href="#65-split-k-与-stream-k消除非方阵与尾波量化wave-quantization">6.5 Split-K 与 Stream-K：消除非方阵与尾波量化（Wave Quantization）</a></li><li class="toc-h2"><a href="#7-突破-simt-天花板ampere-mma-hopper-tma-wgmma-blackwell-tmem">7. 突破 SIMT 天花板：Ampere MMA → Hopper TMA / WGMMA → Blackwell TMEM</a></li><li class="toc-h2"><a href="#8-全书复盘幂律优化曲线与-gpu-底层进阶路线图">8. 全书复盘：幂律优化曲线与 GPU 底层进阶路线图</a></li><li class="toc-h3"><a href="#进阶参考资料与源码路线图">进阶参考资料与源码路线图</a></li></ul></aside>
   </div>
   <div class="lightbox" id="imgLightbox" hidden><img id="lightboxImg" src="" alt="" /></div>
   <script src="../../assets/app.js"></script>
