@@ -1,0 +1,179 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Kernel 1：朴素 CUDA SGEMM、A6000 Roofline 下界与访存剖析 · 完整译文版 · SGEMM_CUDA</title>
+  <meta name="description" content="309 GFLOP/s（1.3% cuBLAS）：线程层次映射、非合并访存与 4.5 ms 理论极限推导" />
+  <link rel="stylesheet" href="../assets/styles.css" />
+  <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/highlight.js@11.10.0/styles/github-dark.min.css" />
+  <script>
+    window.MathJax = {
+      tex: { inlineMath: [['$', '$'], ['\\(', '\\)']], displayMath: [['$$', '$$'], ['\\[', '\\]']], processEscapes: true, tags: 'ams' },
+      options: { skipHtmlTags: ['script', 'noscript', 'style', 'textarea', 'pre', 'code'] }
+    };
+  </script>
+  <script id="MathJax-script" async src="https://cdn.jsdelivr.net/npm/mathjax@3/es5/tex-mml-chtml.js"></script>
+</head>
+<body>
+  <div class="progress-bar" id="readProgress"></div>
+  <header class="site-header">
+    <div class="header-left">
+      <button type="button" class="menu-btn" id="menuToggle" aria-label="打开章节目录">☰</button>
+      <a class="brand" href="../index.html">SGEMM_CUDA<span>完整译文版</span></a>
+    </div>
+    <div class="header-right">
+      <nav class="version-switch" aria-label="切换阅读版本">
+        <a href="../guide/k1-naive/" class="">交互精学版</a>
+        <a href="./" class="active">完整译文版</a>
+      </nav>
+      <a class="icon-btn" href="https://siboehm.com/articles/22/CUDA-MMM" target="_blank" rel="noopener">原著 Worklog ↗</a>
+      <a class="icon-btn" href="https://github.com/Seanium/sgemm-cuda-cn" target="_blank" rel="noopener" aria-label="GitHub 仓库" title="查看 GitHub 仓库">
+        <svg viewBox="0 0 16 16" width="16" height="16" fill="currentColor" aria-hidden="true"><path d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27.68 0 1.36.09 2 .27 1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.013 8.013 0 0016 8c0-4.42-3.58-8-8-8z"/></svg>
+      </a>
+      <button type="button" class="icon-btn" id="themeToggle">☾ 深色</button>
+    </div>
+  </header>
+  <div class="sidebar-backdrop" id="sidebarBackdrop" hidden></div>
+  <div class="page-shell">
+    <aside class="sidebar" id="sidebarNav" aria-label="全书章节导航"><div class="sidebar-group-title">基线与内存优化</div>
+<a class="nav-link" href="../index.html"><span class="nav-part">P0</span><span>总览与基准测试全景</span></a>
+<a class="nav-link active" href="../k1-naive/"><span class="nav-part">P1</span><span>K1：朴素实现与理论下界</span></a>
+<a class="nav-link" href="../k2-coalescing/"><span class="nav-part">P2</span><span>K2：Global Memory 合并</span></a>
+<a class="nav-link" href="../k3-smem-blocking/"><span class="nav-part">P3</span><span>K3：共享内存分块缓存</span></a>
+<div class="sidebar-group-title">分块与向量化</div>
+<a class="nav-link" href="../k4-1d-blocktiling/"><span class="nav-part">P4</span><span>K4：1D Blocktiling</span></a>
+<a class="nav-link" href="../k5-2d-blocktiling/"><span class="nav-part">P5</span><span>K5：2D Blocktiling</span></a>
+<a class="nav-link" href="../k6-vectorize/"><span class="nav-part">P6</span><span>K6：float4 向量化与转置</span></a>
+<div class="sidebar-group-title">进阶调优与前沿</div>
+<a class="nav-link" href="../k7-k8-bank-conflicts/"><span class="nav-part">P7</span><span>K7–K8：Bank Conflict 实测</span></a>
+<a class="nav-link" href="../k9-autotuning/"><span class="nav-part">P8</span><span>K9：模板化自动调优</span></a>
+<a class="nav-link" href="../k10-warptiling/"><span class="nav-part">P9</span><span>K10：Warptiling 三级分块</span></a>
+<a class="nav-link" href="../k11-k12-double-buffering/"><span class="nav-part">P10</span><span>K11–K12：双缓冲与前沿延伸</span></a></aside>
+    <main class="article-wrap">
+      <header class="chapter-header">
+        <div class="chapter-kicker">Part 1 · 完整译文版</div>
+        <h1 class="chapter-title">Kernel 1：朴素 CUDA SGEMM、A6000 Roofline 下界与访存剖析</h1>
+        <p class="chapter-subtitle">309 GFLOP/s（1.3% cuBLAS）：线程层次映射、非合并访存与 4.5 ms 理论极限推导</p>
+        <div class="chapter-meta">
+          <span>原著：<a href="https://github.com/siboehm/SGEMM_CUDA" target="_blank" rel="noopener">siboehm/SGEMM_CUDA ↗</a></span>
+          <span>·</span>
+          <a href="../guide/k1-naive/">切换至交互精学版 →</a>
+        </div>
+      </header>
+      <article class="prose"><p>本节从最直接的朴素 CUDA 矩阵乘法实现（Kernel 1）出发，介绍 CUDA 的三级线程执行层次、分块量化（Tile Quantization）现象，并以 RTX A6000 硬件参数为基准推导 FP32 SGEMM 的理论最短运行时间下界，最后剖析朴素 Kernel 仅有约 300 GFLOP/s 的访存根因。</p>
+<h2 id="kernel-1朴素实现naive-implementation">Kernel 1：朴素实现（Naive Implementation）</h2>
+<p>在 CUDA 编程模型中，计算被组织为一个三级层次结构。每次启动（invoke）一个 CUDA Kernel 都会创建一个新的 <strong>Grid（网格）</strong>，它由多个 <strong>Block（线程块）</strong> 组成；而每个 Block 最多包含 1024 个独立的 <strong>Thread（线程）</strong><button type="button" class="fn-ref" id="fnref-1" data-fn="1">[1]</button><span class="fn-inline" id="fn-inline-1" hidden><strong>[注 1]</strong> 这些硬件上限常数均可在《CUDA Programming Guide》中查到。</span>。处于同一个 Block 内的线程可以访问同一块共享内存区域（Shared Memory，简称 <strong>SMEM</strong>）。</p>
+<p>一个 Block 内的线程数量通过通常命名为 <code>blockDim</code> 的变量进行配置，它是一个由三个整数构成的向量。这三个分量分别指定了 <code>blockDim.x</code>、<code>blockDim.y</code> 与 <code>blockDim.z</code> 的尺寸，如下图所示：</p>
+<figure class="book-figure"><img src="../assets/images/CUDA_thread_hierarchy.png" alt="CUDA 线程层次结构：Grid、Block 与 Thread 三级组织" loading="lazy" /><figcaption>CUDA 线程层次结构：Grid、Block 与 Thread 三级组织</figcaption></figure>
+<p>类似地，一个 Grid 中的 Block 数量可以通过 <code>gridDim</code> 变量来配置。当我们从主机端（Host）<button type="button" class="fn-ref" id="fnref-2" data-fn="2">[2]</button><span class="fn-inline" id="fn-inline-2" hidden><strong>[注 2]</strong> 在加速器术语中，Host 指代 CPU，Device 指代加速器（在这里即 GPU）。</span>启动一个新的 Kernel 时，它会创建一个单独的 Grid，其中包含所指定数量的 Block 和 Thread<button type="button" class="fn-ref" id="fnref-3" data-fn="3">[3]</button><span class="fn-inline" id="fn-inline-3" hidden><strong>[注 3]</strong> 从这里开始，我将只讨论二维（2D）的 Grid 和 Block，一方面是因为三维结构在实际中很少用到，另一方面是因为在三维空间里画示意图实在太难了。</span>。需要牢记的是：我们刚刚讨论的线程层次结构主要关乎<strong>程序的正确性</strong>；而就<strong>程序性能</strong>而言（正如我们稍后会看到的），把同一个 Block 里的所有线程视作完全等价并不是个好主意。</p>
+<p>对于我们的第一个 Kernel，我们将利用 Grid、Block 和 Thread 的层次结构，为每个线程分配结果矩阵 $C$ 中一个唯一的元素位置。随后，该线程会计算 $A$ 中对应行与 $B$ 中对应列的点积，并将结果写回 $C$。由于矩阵 $C$ 的每个位置都只会被唯一一个线程写入，因此这里不需要任何同步操作。我们按如下方式启动该 Kernel：</p>
+<pre><code class="hljs language-cpp"><span class="hljs-comment">// 创建足够多的 Block 以覆盖整个结果矩阵 C</span>
+<span class="hljs-function">dim3 <span class="hljs-title">gridDim</span><span class="hljs-params">(CEIL_DIV(M, <span class="hljs-number">32</span>), CEIL_DIV(N, <span class="hljs-number">32</span>), <span class="hljs-number">1</span>)</span></span>;
+<span class="hljs-comment">// 每个 Block 包含 32 * 32 = 1024 个线程</span>
+<span class="hljs-function">dim3 <span class="hljs-title">blockDim</span><span class="hljs-params">(<span class="hljs-number">32</span>, <span class="hljs-number">32</span>, <span class="hljs-number">1</span>)</span></span>;
+<span class="hljs-comment">// 在设备端异步启动 Kernel 执行</span>
+<span class="hljs-comment">// 该函数调用在主机端会立即返回</span>
+sgemm_naive&lt;&lt;&lt;gridDim, blockDim&gt;&gt;&gt;(M, N, K, alpha, A, B, beta, C);
+</code></pre>
+<p>CUDA 代码是从<strong>单线程视角</strong>编写的。在 Kernel 代码内部，我们通过内置变量 <code>blockIdx</code> 和 <code>threadIdx</code> 获取索引，不同线程访问这些变量时会返回各自对应的值<button type="button" class="fn-ref" id="fnref-4" data-fn="4">[4]</button><span class="fn-inline" id="fn-inline-4" hidden><strong>[注 4]</strong> 在我们的例子中，<code>threadIdx.x</code> 和 <code>threadIdx.y</code> 会根据线程在 Block 中的位置在 <code>0</code> 到 <code>31</code> 之间变化。<code>blockIdx.x</code> 和 <code>blockIdx.y</code> 同理，会根据该线程所在 Block 在 Grid 中的位置在 <code>0</code> 到 <code>CEIL_DIV(M, 32) - 1</code> 或 <code>CEIL_DIV(N, 32) - 1</code> 之间变化。后续我们将大量处理矩阵的跨步（strided）内存布局索引；Edward Yang 关于 PyTorch Internals 的文章对跨步张量（strided tensors）有非常清晰的讲解。</span>：</p>
+<pre><code class="hljs language-cpp"><span class="hljs-function">__global__ <span class="hljs-type">void</span> <span class="hljs-title">sgemm_naive</span><span class="hljs-params">(<span class="hljs-type">int</span> M, <span class="hljs-type">int</span> N, <span class="hljs-type">int</span> K, <span class="hljs-type">float</span> alpha, <span class="hljs-type">const</span> <span class="hljs-type">float</span> *A,
+                            <span class="hljs-type">const</span> <span class="hljs-type">float</span> *B, <span class="hljs-type">float</span> beta, <span class="hljs-type">float</span> *C)</span> </span>{
+  <span class="hljs-comment">// 计算当前线程负责的输出矩阵 C 的坐标</span>
+  <span class="hljs-type">const</span> uint x = blockIdx.x * blockDim.x + threadIdx.x;
+  <span class="hljs-type">const</span> uint y = blockIdx.y * blockDim.y + threadIdx.y;
+
+  <span class="hljs-comment">// 当 M 或 N 不是 32 的整数倍时，这个 `if` 边界判断是必需的</span>
+  <span class="hljs-keyword">if</span> (x &lt; M &amp;&amp; y &lt; N) {
+    <span class="hljs-type">float</span> tmp = <span class="hljs-number">0.0</span>;
+    <span class="hljs-keyword">for</span> (<span class="hljs-type">int</span> i = <span class="hljs-number">0</span>; i &lt; K; ++i) {
+      tmp += A[x * K + i] * B[i * N + y];
+    }
+    <span class="hljs-comment">// C = α*(A@B)+β*C</span>
+    C[x * N + y] = alpha * tmp + beta * C[x * N + y];
+  }
+}
+</code></pre>
+<p>下面通过两张图来直观理解这个朴素 Kernel<button type="button" class="fn-ref" id="fnref-5" data-fn="5">[5]</button><span class="fn-inline" id="fn-inline-5" hidden><strong>[注 5]</strong> 如果矩阵尺寸无法被 Block 尺寸整除，我们就必须额外启动边缘 Block 来处理余数部分。例如在下图中，我们创建了 9 个线程数相同的 Block，但其中只有 4 个 Block 充分利用了全部 1024 个线程。这种现象称为<strong>分块量化（Tile Quantization）</strong>，只要我们试图用固定大小的块去覆盖可变尺寸的输入，就会出现这种效应。</span>：</p>
+<figure class="book-figure"><img src="../assets/images/Tile_quantization.png" alt="Tile Quantization（分块量化）示意图：矩阵尺寸无法整除 Block 尺寸时边缘 Block 存在空闲线程" loading="lazy" /><figcaption>Tile Quantization（分块量化）示意图：矩阵尺寸无法整除 Block 尺寸时边缘 Block 存在空闲线程</figcaption></figure>
+<figure class="book-figure"><img src="../assets/images/naive-kernel.png" alt="朴素 CUDA SGEMM Kernel 的计算映射：单线程计算 A 的一行与 B 的一列点积得到 C 的单个元素" loading="lazy" /><figcaption>朴素 CUDA SGEMM Kernel 的计算映射：单线程计算 A 的一行与 B 的一列点积得到 C 的单个元素</figcaption></figure>
+<p>在我的 RTX A6000 GPU 上，这个 Kernel 处理三个 $4092^2$ 的 FP32 矩阵大约耗时 <strong>0.5 秒</strong>。在深入分析原因之前，我们先做一些与具体实现无关的理论估算：</p>
+<h2 id="最快理论运行时间的下界估算">最快理论运行时间的下界估算</h2>
+<p>对于两个 $4092^2$ 矩阵相乘、再加上一个 $4092^2$ 矩阵（构成完整的 GEMM：$C = \alpha AB + \beta C$）：</p>
+<ul>
+<li><strong>总浮点运算量（Total FLOPs）</strong>：<button type="button" class="fn-ref" id="fnref-6" data-fn="6">[6]</button><span class="fn-inline" id="fn-inline-6" hidden><strong>[注 6]</strong> 对于结果矩阵 $C$ 的全部 $4092^2$ 个元素中的每一个，我们都需要计算两个长度为 $4092$ 的向量的点积，每一步包含一次乘法和一次加法。“先乘后加”通常会被映射为一条名为 <strong>FMA（Fused Multiply-Add，融合乘加）</strong> 的单条汇编指令，但在算力计量上仍然计为 2 次 FLOP。</span>
+\[2 \times 4092^3 + 4092^2 = 137\text{ GFLOPs}\]</li>
+<li><strong>需读取的数据总量（绝对最小值！）</strong>：
+\[3 \times 4092^2 \times 4\text{ B} = 201\text{ MB}\]</li>
+<li><strong>需写回的数据总量</strong>：
+\[4092^2 \times 4\text{ B} = 67\text{ MB}\]</li>
+</ul>
+<p>因此，假设拥有足够大的片上缓存，<strong>268 MB</strong> 是任何实现方案往返 GPU 全局内存（Global Memory）所必须传输的数据量绝对下限<button type="button" class="fn-ref" id="fnref-7" data-fn="7">[7]</button><span class="fn-inline" id="fn-inline-7" hidden><strong>[注 7]</strong> 全局内存（Global Memory，简称 GMEM）是 GPU 的主存区域。当 NVIDIA 宣传某款 GPU 配备 80 GB 显存和 1 TB/s 带宽时，指的就是全局内存的容量和带宽。后文我们还会讨论 GPU 上的其他存储区域（例如共享内存 SMEM），它们在物理上完全独立，具有截然不同的性能特征。</span><button type="button" class="fn-ref" id="fnref-8" data-fn="8">[8]</button><span class="fn-inline" id="fn-inline-8" hidden><strong>[注 8]</strong> 作为参考，cuBLAS 的 Kernel 在整个计算过程中总共只加载了约 500 MB 的全局内存数据。我们后面将会看到，提高算术强度（Arithmetic Intensity）是如何让我们把访存总量压低到这一水平的。</span>。</p>
+<p>接下来，让我们估算一下 Kernel 性能的理论上限。RTX A6000 标称提供 <strong>30 TFLOP/s</strong> 的 FP32 计算吞吐量以及 <strong>768 GB/s</strong> 的全局内存带宽。如果我们能够跑满这两项指标<button type="button" class="fn-ref" id="fnref-9" data-fn="9">[9]</button><span class="fn-inline" id="fn-inline-9" hidden><strong>[注 9]</strong> 需要提醒的是，峰值 FLOPs 是一个高度简化的指标，它强烈依赖于指令组合（instruction mix）。如果你大量使用除法指令（DIV），是绝对不可能达到 30 TFLOP/s 的。不过，由于矩阵乘法主要使用 FMA 指令——而 FMA 往往是吞吐最高的浮点指令——我们确实有很大机会逼近该峰值算力。带宽也是同样的道理：只有当访存模式契合硬件特性时，才可能跑满峰值带宽。</span>，那么纯计算耗时只需 <strong>4.5 ms</strong>，而纯内存传输耗时只需 <strong>0.34 ms</strong>。</p>
+<p>由此可见，在这份粗略估算中，计算耗时大约是访存耗时的 <strong>10 倍</strong>（精确比值约 13 倍）。这意味着，只要我们最终优化出的 Kernel 所传输的全局内存数据量低于绝对下限 268 MB<button type="button" class="fn-ref" id="fnref-10" data-fn="10">[10]</button><span class="fn-inline" id="fn-inline-10" hidden><strong>[注 10]</strong> 译注：原文此处写作 “278MB”，系对前文 201 MB + 67 MB = 268 MB 的轻微笔误。</span> 的 10 倍，它就必然是<strong>算力受限（Compute-Bound）</strong>的<button type="button" class="fn-ref" id="fnref-11" data-fn="11">[11]</button><span class="fn-inline" id="fn-inline-11" hidden><strong>[注 11]</strong> RTX A6000 标称拥有 309 TFLOP/s 的 Tensor Core 算力。如果我们能用 Tensor Core 来执行 FP32 矩阵乘法，纯计算耗时将仅需 0.44 ms；此时即便是高度优化的 $4092^2$ 矩阵乘法 Kernel，也几乎肯定会重新落入内存带宽受限（Memory-Bound）区间。这一对比直观地展现了 Tensor Core 的恐怖速度。</span>。</p>
+<p>既然我们已经算出了 FP32 GEMM 计算的理论时间下界，现在让我们回到手头这个朴素 Kernel，看看它为何比理论极限慢了这么多。</p>
+<h2 id="朴素-kernel-的访存模式">朴素 Kernel 的访存模式</h2>
+<p>在我们的朴素 Kernel 中，同一个 Block 内线程索引为 <code>(0, 0)</code> 和 <code>(0, 1)</code> 的两个线程会加载矩阵 $B$ 的<strong>同一列</strong>，但加载矩阵 $A$ 的<strong>不同行</strong>。如果假设完全没有缓存（zero caching）的最坏情况，那么每个线程都需要从全局内存中加载 $2 \times 4092 + 1$ 个 <code>float</code>（读取 $A$ 的一整行、$B$ 的一整列以及 $C$ 的原值）。由于总共有 $4092^2$ 个线程，这将产生高达 <strong>548 GB</strong> 的全局内存流量。</p>
+<p>下图以两个线程 A（红色）与 B（绿色）为例，可视化展示了朴素 Kernel 的访存模式：</p>
+<figure class="book-figure"><img src="../assets/images/naive_kernel_mem_access.png" alt="朴素 Kernel 的全局内存访存模式：线程 A（红）与线程 B（绿）分别读取矩阵 A 的不同行与矩阵 B 的同一列" loading="lazy" /><figcaption>朴素 Kernel 的全局内存访存模式：线程 A（红）与线程 B（绿）分别读取矩阵 A 的不同行与矩阵 B 的同一列</figcaption></figure>
+<p>总结一下：当我在 RTX A6000 GPU 上运行这个朴素 Kernel 执行两个 $4092 \times 4092$ 的 FP32 矩阵乘法时，它只达到了约 <strong>300 GFLOP/s</strong> 的性能。考虑到 A6000 标称拥有接近 30 TFLOP/s 的算力，这个表现可谓惨不忍睹<button type="button" class="fn-ref" id="fnref-12" data-fn="12">[12]</button><span class="fn-inline" id="fn-inline-12" hidden><strong>[注 12]</strong> 顺便做个对比：300 GFLOP/s 大致也就相当于我早先关于 CPU 矩阵乘法的文章里，那颗 2015 年 Haswell CPU 跑优化 BLAS 库所能达到的性能。</span>。</p>
+<p>那么，我们该如何着手让它变快呢？首要切入点就是优化 Kernel 的内存访问模式，使全局内存访存能够被<strong>合并（Coalesced）</strong>为更少的内存事务。</p>
+<h2 id="完整上游源码srckernels1naivecuh">完整上游源码：<code>src/kernels/1_naive.cuh</code></h2>
+<p>以下为上游仓库 <code>siboehm/SGEMM_CUDA</code> 中 Kernel 1 的完整源文件（原文逐字收录）：</p>
+<pre><code class="hljs language-cpp"><span class="hljs-meta">#<span class="hljs-keyword">pragma</span> once</span>
+
+<span class="hljs-meta">#<span class="hljs-keyword">include</span> <span class="hljs-string">&lt;cstdio&gt;</span></span>
+<span class="hljs-meta">#<span class="hljs-keyword">include</span> <span class="hljs-string">&lt;cstdlib&gt;</span></span>
+<span class="hljs-meta">#<span class="hljs-keyword">include</span> <span class="hljs-string">&lt;cublas_v2.h&gt;</span></span>
+<span class="hljs-meta">#<span class="hljs-keyword">include</span> <span class="hljs-string">&lt;cuda_runtime.h&gt;</span></span>
+
+<span class="hljs-comment">/*
+
+Matrix sizes:
+MxK * KxN = MxN
+
+*/</span>
+
+<span class="hljs-function">__global__ <span class="hljs-type">void</span> <span class="hljs-title">sgemm_naive</span><span class="hljs-params">(<span class="hljs-type">int</span> M, <span class="hljs-type">int</span> N, <span class="hljs-type">int</span> K, <span class="hljs-type">float</span> alpha, <span class="hljs-type">const</span> <span class="hljs-type">float</span> *A,
+                            <span class="hljs-type">const</span> <span class="hljs-type">float</span> *B, <span class="hljs-type">float</span> beta, <span class="hljs-type">float</span> *C)</span> </span>{
+  <span class="hljs-type">const</span> uint x = blockIdx.x * blockDim.x + threadIdx.x;
+  <span class="hljs-type">const</span> uint y = blockIdx.y * blockDim.y + threadIdx.y;
+
+  <span class="hljs-comment">// if statement is necessary to make things work under tile quantization</span>
+  <span class="hljs-keyword">if</span> (x &lt; M &amp;&amp; y &lt; N) {
+    <span class="hljs-type">float</span> tmp = <span class="hljs-number">0.0</span>;
+    <span class="hljs-keyword">for</span> (<span class="hljs-type">int</span> i = <span class="hljs-number">0</span>; i &lt; K; ++i) {
+      tmp += A[x * K + i] * B[i * N + y];
+    }
+    <span class="hljs-comment">// C = α*(A@B)+β*C</span>
+    C[x * N + y] = alpha * tmp + beta * C[x * N + y];
+  }
+}
+</code></pre>
+<h3 id="源码逐行工程注解">源码逐行工程注解</h3>
+<ol>
+<li><strong>主机端启动配置（<code>src/runner.cu</code>）</strong>：
+上游评测框架中的 <code>run_sgemm_naive</code> 采用 <code>dim3 blockDim(32, 32)</code>（每 Block 1024 线程，即 32 个 Warp）以及 <code>dim3 gridDim(CEIL_DIV(M, 32), CEIL_DIV(N, 32))</code>。其中宏 <code>CEIL_DIV(M, N)</code> 定义为 <code>((M) + (N) - 1) / (N)</code>，用于向上取整分配覆盖全矩阵的线程块。</li>
+<li><strong>行/列坐标映射（第 17–18 行）</strong>：
+<code>x</code> 对应输出矩阵 $C$ 的<strong>行索引</strong>（范围 $[0, M-1]$），绑定到了 <code>threadIdx.x</code>；<code>y</code> 对应输出矩阵 $C$ 的<strong>列索引</strong>（范围 $[0, N-1]$），绑定到了 <code>threadIdx.y</code>。由于 CUDA 硬件按 <code>threadIdx.x</code> 优先变化的方式划分 Warp，这一看似无害的绑定实际上埋下了全局内存<strong>跨步非合并访存</strong>的性能隐患（详见下一章 Kernel 2）。</li>
+<li><strong>分块量化越界保护（第 21 行）</strong>：
+<code>if (x &lt; M &amp;&amp; y &lt; N)</code> 防止在 $M$ 或 $N$ 不能被 32 整除时，边缘 Block 中的多余线程发生非法显存读写。</li>
+<li><strong>内层点积累加循环（第 22–25 行）</strong>：
+矩阵 $A$（$M \times K$）、$B$（$K \times N$）、$C$（$M \times N$）均按<strong>行主序（Row-Major）</strong>存储。局部变量 <code>tmp</code> 驻留在线程私有寄存器中，每次迭代执行一次 <code>A[x * K + i]</code> 与 <code>B[i * N + y]</code> 的全局内存读取和一次 FMA 累加；全程未利用任何共享内存（SMEM），也未进行任何跨输出元素的寄存器复用。</li>
+<li><strong>结果缩放与回写（第 27 行）</strong>：
+遵循标准 BLAS SGEMM 语义 $C \leftarrow \alpha (AB) + \beta C$，最后一次读取 <code>C[x * N + y]</code> 并将最终结果写回全局内存。</li>
+</ol>
+</article>
+      <section class="endnotes-section" id="footnotes"><h2>本节注释</h2><ol><li id="fn-1">这些硬件上限常数均可在《CUDA Programming Guide》中查到。 <a class="fn-back" href="#fnref-1">↩ 返回正文</a></li><li id="fn-2">在加速器术语中，Host 指代 CPU，Device 指代加速器（在这里即 GPU）。 <a class="fn-back" href="#fnref-2">↩ 返回正文</a></li><li id="fn-3">从这里开始，我将只讨论二维（2D）的 Grid 和 Block，一方面是因为三维结构在实际中很少用到，另一方面是因为在三维空间里画示意图实在太难了。 <a class="fn-back" href="#fnref-3">↩ 返回正文</a></li><li id="fn-4">在我们的例子中，<code>threadIdx.x</code> 和 <code>threadIdx.y</code> 会根据线程在 Block 中的位置在 <code>0</code> 到 <code>31</code> 之间变化。<code>blockIdx.x</code> 和 <code>blockIdx.y</code> 同理，会根据该线程所在 Block 在 Grid 中的位置在 <code>0</code> 到 <code>CEIL_DIV(M, 32) - 1</code> 或 <code>CEIL_DIV(N, 32) - 1</code> 之间变化。后续我们将大量处理矩阵的跨步（strided）内存布局索引；Edward Yang 关于 PyTorch Internals 的文章对跨步张量（strided tensors）有非常清晰的讲解。 <a class="fn-back" href="#fnref-4">↩ 返回正文</a></li><li id="fn-5">如果矩阵尺寸无法被 Block 尺寸整除，我们就必须额外启动边缘 Block 来处理余数部分。例如在下图中，我们创建了 9 个线程数相同的 Block，但其中只有 4 个 Block 充分利用了全部 1024 个线程。这种现象称为<strong>分块量化（Tile Quantization）</strong>，只要我们试图用固定大小的块去覆盖可变尺寸的输入，就会出现这种效应。 <a class="fn-back" href="#fnref-5">↩ 返回正文</a></li><li id="fn-6">对于结果矩阵 $C$ 的全部 $4092^2$ 个元素中的每一个，我们都需要计算两个长度为 $4092$ 的向量的点积，每一步包含一次乘法和一次加法。“先乘后加”通常会被映射为一条名为 <strong>FMA（Fused Multiply-Add，融合乘加）</strong> 的单条汇编指令，但在算力计量上仍然计为 2 次 FLOP。 <a class="fn-back" href="#fnref-6">↩ 返回正文</a></li><li id="fn-7">全局内存（Global Memory，简称 GMEM）是 GPU 的主存区域。当 NVIDIA 宣传某款 GPU 配备 80 GB 显存和 1 TB/s 带宽时，指的就是全局内存的容量和带宽。后文我们还会讨论 GPU 上的其他存储区域（例如共享内存 SMEM），它们在物理上完全独立，具有截然不同的性能特征。 <a class="fn-back" href="#fnref-7">↩ 返回正文</a></li><li id="fn-8">作为参考，cuBLAS 的 Kernel 在整个计算过程中总共只加载了约 500 MB 的全局内存数据。我们后面将会看到，提高算术强度（Arithmetic Intensity）是如何让我们把访存总量压低到这一水平的。 <a class="fn-back" href="#fnref-8">↩ 返回正文</a></li><li id="fn-9">需要提醒的是，峰值 FLOPs 是一个高度简化的指标，它强烈依赖于指令组合（instruction mix）。如果你大量使用除法指令（DIV），是绝对不可能达到 30 TFLOP/s 的。不过，由于矩阵乘法主要使用 FMA 指令——而 FMA 往往是吞吐最高的浮点指令——我们确实有很大机会逼近该峰值算力。带宽也是同样的道理：只有当访存模式契合硬件特性时，才可能跑满峰值带宽。 <a class="fn-back" href="#fnref-9">↩ 返回正文</a></li><li id="fn-10">译注：原文此处写作 “278MB”，系对前文 201 MB + 67 MB = 268 MB 的轻微笔误。 <a class="fn-back" href="#fnref-10">↩ 返回正文</a></li><li id="fn-11">RTX A6000 标称拥有 309 TFLOP/s 的 Tensor Core 算力。如果我们能用 Tensor Core 来执行 FP32 矩阵乘法，纯计算耗时将仅需 0.44 ms；此时即便是高度优化的 $4092^2$ 矩阵乘法 Kernel，也几乎肯定会重新落入内存带宽受限（Memory-Bound）区间。这一对比直观地展现了 Tensor Core 的恐怖速度。 <a class="fn-back" href="#fnref-11">↩ 返回正文</a></li><li id="fn-12">顺便做个对比：300 GFLOP/s 大致也就相当于我早先关于 CPU 矩阵乘法的文章里，那颗 2015 年 Haswell CPU 跑优化 BLAS 库所能达到的性能。 <a class="fn-back" href="#fnref-12">↩ 返回正文</a></li></ol></section>
+      <nav class="chapter-pager" aria-label="章节导航">
+        <a class="pager-card prev" href="../index.html"><span class="pager-dir">← 上一章 (Part 0)</span><span class="pager-title">总览与基准测试全景</span></a>
+        <a class="pager-card next" href="../k2-coalescing/"><span class="pager-dir">下一章 (Part 2) →</span><span class="pager-title">K2：Global Memory 合并</span></a>
+      </nav>
+    </main>
+    <aside class="toc-sidebar" aria-label="本页目录"><div class="toc-title">本页目录</div><ul class="toc-list"><li class="toc-h2"><a href="#kernel-1朴素实现naive-implementation">Kernel 1：朴素实现（Naive Implementation）</a></li><li class="toc-h2"><a href="#最快理论运行时间的下界估算">最快理论运行时间的下界估算</a></li><li class="toc-h2"><a href="#朴素-kernel-的访存模式">朴素 Kernel 的访存模式</a></li><li class="toc-h2"><a href="#完整上游源码srckernels1naivecuh">完整上游源码：src/kernels/1_naive.cuh</a></li><li class="toc-h3"><a href="#源码逐行工程注解">源码逐行工程注解</a></li></ul></aside>
+  </div>
+  <div class="lightbox" id="imgLightbox" hidden><img id="lightboxImg" src="" alt="" /></div>
+  <script src="../assets/app.js"></script>
+  
+</body>
+</html>

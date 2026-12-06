@@ -1,0 +1,314 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Kernel 2：Global Memory 合并访存与 Warp 线程索引重排 · 交互精学版 · SGEMM_CUDA</title>
+  <meta name="description" content="1,986 GFLOP/s（8.5% cuBLAS）：一行索引交换带来 6.4x 暴涨的硬件突发传输机制" />
+  <link rel="stylesheet" href="../../assets/styles.css" />
+  <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/highlight.js@11.10.0/styles/github-dark.min.css" />
+  <script>
+    window.MathJax = {
+      tex: { inlineMath: [['$', '$'], ['\\(', '\\)']], displayMath: [['$$', '$$'], ['\\[', '\\]']], processEscapes: true, tags: 'ams' },
+      options: { skipHtmlTags: ['script', 'noscript', 'style', 'textarea', 'pre', 'code'] }
+    };
+  </script>
+  <script id="MathJax-script" async src="https://cdn.jsdelivr.net/npm/mathjax@3/es5/tex-mml-chtml.js"></script>
+</head>
+<body>
+  <div class="progress-bar" id="readProgress"></div>
+  <header class="site-header">
+    <div class="header-left">
+      <button type="button" class="menu-btn" id="menuToggle" aria-label="打开章节目录">☰</button>
+      <a class="brand" href="../index.html">SGEMM_CUDA<span>交互精学版</span></a>
+    </div>
+    <div class="header-right">
+      <nav class="version-switch" aria-label="切换阅读版本">
+        <a href="./" class="active">交互精学版</a>
+        <a href="../../k2-coalescing/" class="">完整译文版</a>
+      </nav>
+      <a class="icon-btn" href="https://siboehm.com/articles/22/CUDA-MMM" target="_blank" rel="noopener">原著 Worklog ↗</a>
+      <a class="icon-btn" href="https://github.com/Seanium/sgemm-cuda-cn" target="_blank" rel="noopener" aria-label="GitHub 仓库" title="查看 GitHub 仓库">
+        <svg viewBox="0 0 16 16" width="16" height="16" fill="currentColor" aria-hidden="true"><path d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27.68 0 1.36.09 2 .27 1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.013 8.013 0 0016 8c0-4.42-3.58-8-8-8z"/></svg>
+      </a>
+      <button type="button" class="icon-btn" id="themeToggle">☾ 深色</button>
+    </div>
+  </header>
+  <div class="sidebar-backdrop" id="sidebarBackdrop" hidden></div>
+  <div class="page-shell">
+    <aside class="sidebar" id="sidebarNav" aria-label="全书章节导航"><div class="sidebar-group-title">基线与内存优化</div>
+<a class="nav-link" href="../index.html"><span class="nav-part">P0</span><span>总览与基准测试全景</span></a>
+<a class="nav-link" href="../k1-naive/"><span class="nav-part">P1</span><span>K1：朴素实现与理论下界</span></a>
+<a class="nav-link active" href="../k2-coalescing/"><span class="nav-part">P2</span><span>K2：Global Memory 合并</span></a>
+<a class="nav-link" href="../k3-smem-blocking/"><span class="nav-part">P3</span><span>K3：共享内存分块缓存</span></a>
+<div class="sidebar-group-title">分块与向量化</div>
+<a class="nav-link" href="../k4-1d-blocktiling/"><span class="nav-part">P4</span><span>K4：1D Blocktiling</span></a>
+<a class="nav-link" href="../k5-2d-blocktiling/"><span class="nav-part">P5</span><span>K5：2D Blocktiling</span></a>
+<a class="nav-link" href="../k6-vectorize/"><span class="nav-part">P6</span><span>K6：float4 向量化与转置</span></a>
+<div class="sidebar-group-title">进阶调优与前沿</div>
+<a class="nav-link" href="../k7-k8-bank-conflicts/"><span class="nav-part">P7</span><span>K7–K8：Bank Conflict 实测</span></a>
+<a class="nav-link" href="../k9-autotuning/"><span class="nav-part">P8</span><span>K9：模板化自动调优</span></a>
+<a class="nav-link" href="../k10-warptiling/"><span class="nav-part">P9</span><span>K10：Warptiling 三级分块</span></a>
+<a class="nav-link" href="../k11-k12-double-buffering/"><span class="nav-part">P10</span><span>K11–K12：双缓冲与前沿延伸</span></a></aside>
+    <main class="article-wrap">
+      <header class="chapter-header">
+        <div class="chapter-kicker">Part 2 · 交互精学版</div>
+        <h1 class="chapter-title">Kernel 2：Global Memory 合并访存与 Warp 线程索引重排</h1>
+        <p class="chapter-subtitle">1,986 GFLOP/s（8.5% cuBLAS）：一行索引交换带来 6.4x 暴涨的硬件突发传输机制</p>
+        <div class="chapter-meta">
+          <span>原著：<a href="https://github.com/siboehm/SGEMM_CUDA" target="_blank" rel="noopener">siboehm/SGEMM_CUDA ↗</a></span>
+          <span>·</span>
+          <a href="../../k2-coalescing/">切换至完整译文版 →</a>
+        </div>
+      </header>
+      <article class="prose"><p>在不改动矩阵乘法算法、不引入共享内存、甚至<strong>几乎不改变编译器生成的 SASS 访存指令类型</strong>的前提下，仅仅将线程到结果矩阵 $C$ 的两行索引映射对调，Kernel 2 就将 RTX A6000 上的 SGEMM 性能从 <strong>309.0 GFLOP/s</strong> 拉升至 <strong>1,986.5 GFLOP/s</strong>（<strong>6.4 倍加速</strong>），全局显存有效吞吐量从 <strong>15 GB/s</strong> 跃升至 <strong>110 GB/s</strong>（<strong>7.3 倍提升</strong>）。本篇从 GPU 的 Warp 调度模型、32B Sector / 128B 缓存行突发传输以及逐线程地址步长推导出发，彻底拆解这一惊人跃迁背后的微架构机理。</p>
+<h2 id="1-硬件执行模型smwarp-scheduler-与线程线性化">1. 硬件执行模型：SM、Warp Scheduler 与线程线性化</h2>
+<p>在 <a href="../k1-naive/">Kernel 1</a> 中我们看到了 CUDA 的逻辑三级线程层次（Grid → Block → Thread）。但在物理硅片上，SM（流式多处理器）并不是以单个线程为单位调度指令的，而是以 <strong>Warp（线程束，固定 32 个线程）</strong> 作为最基本的调度与执行粒度。</p>
+<p>以本文基准平台 <strong>NVIDIA RTX A6000（Ampere GA102，Compute Capability 8.6）</strong> 为例：</p>
+<ul>
+<li>整张 GPU 包含 <strong>84 个 SM</strong>；</li>
+<li>每个 SM 内部划分为 <strong>4 个 Processing Block（子分区，SMSP）</strong>，每个子分区配备 <strong>1 个 Warp Scheduler</strong>（即每个 SM 共有 4 个物理 Warp Scheduler）、独立的寄存器文件分区与指令发射端口；</li>
+<li>当一个 Block 被调度到某个 SM 上时，其所有线程首先按线性 <code>threadId</code> 切分为若干个 32 线程的 Warp，再静态轮转分配到这 4 个 Warp Scheduler 上驻留并交替发射指令。</li>
+</ul>
+<div class="callout"><p><strong>架构演进提示：Volta 之后的独立线程调度（ITS）</strong></p>
+<p>在 Volta（SM_70）之前的架构中，一个 Warp 内的 32 个线程严格共享同一个程序计数器（PC）和调用栈，遇到分支时硬件通过 Active Mask 串行执行各分支，这导致老代码中常出现隐式依赖“Warp 同步锁步（warp-synchronous）”的写法。从 Volta 架构起，NVIDIA 引入了 <strong>Independent Thread Scheduling（独立线程调度）</strong>，为 Warp 内的每个线程维护独立的 PC 与调用栈，不同分支路径的指令甚至可以交错执行。因此现代 CUDA 代码绝不能隐式假定同 Warp 线程天然锁步，需要 Warp 级同步时必须显式调用 <code>__syncwarp()</code>。</p>
+</div>
+<h3 id="多维-blockdim-到线性-threadid-与-warp-的精确映射">多维 <code>blockDim</code> 到线性 <code>threadId</code> 与 Warp 的精确映射</h3>
+<p>无论你在启动 Kernel 时将 <code>blockDim</code> 设为 1D、2D 还是 3D，硬件都会按<strong><code>x</code> 维变化最快、<code>y</code> 维次之、<code>z</code> 维最慢</strong>的规则将三维坐标展平为一维线性编号 <code>threadId</code>，并据此切分 Warp ID 与 Warp 内的 Lane ID：</p>
+<p>\[
+\text{threadId} = \text{threadIdx.x} + \text{blockDim.x} \cdot \left(\text{threadIdx.y} + \text{blockDim.y} \cdot \text{threadIdx.z}\right)
+\]</p>
+<p>\[
+\text{warpId} = \left\lfloor \frac{\text{threadId}}{32} \right\rfloor, \qquad \text{laneId} = \text{threadId} \bmod 32
+\]</p>
+<p>Simon Boehm 在原文中形象地将这种三维展平顺序称为 Warp 空间中的“列主序（column-major）”——因为<strong>第一维 <code>threadIdx.x</code> 才是沿着同一个 Warp 的 32 条 Lane 连续递增的维度</strong>。下图以缩小的“8 线程/Warp”直观展示了 2D/3D Block 中的相邻 <code>threadIdx.x</code> 线程如何落入同一个 Warp：</p>
+<figure class="book-figure"><img src="../../assets/images/threadId_to_warp_mapping.png" alt="多维 blockDim 线程索引向线性 threadId 与 Warp 映射示意图（图中以 8 线程/Warp 示意，真实硬件为 32 线程/Warp）" loading="lazy" /><figcaption>多维 blockDim 线程索引向线性 threadId 与 Warp 映射示意图（图中以 8 线程/Warp 示意，真实硬件为 32 线程/Warp）</figcaption></figure>
+<p>对于 Kernel 1 使用的 <code>blockDim(32, 32, 1)</code>，每个 Block 共 1,024 个线程（32 个 Warp）：</p>
+<ul>
+<li><strong>Warp 0</strong> 包含 <code>(threadIdx.x = 0..31, threadIdx.y = 0)</code>；</li>
+<li><strong>Warp 1</strong> 包含 <code>(threadIdx.x = 0..31, threadIdx.y = 1)</code>；</li>
+<li>依此类推，<strong>固定 <code>threadIdx.y</code>、遍历 <code>threadIdx.x</code></strong> 才是同一个 Warp 的 32 个线程！</li>
+</ul>
+<hr>
+<h2 id="2-全局内存合并机制32b-sector128b-缓存行与运行时合并">2. 全局内存合并机制：32B Sector、128B 缓存行与运行时合并</h2>
+<p>当一个 Warp 的 32 个线程共同执行一条全局内存加载指令（如 FP32 的 <code>LDG.E</code>）时，32 条 Lane 会各自算出一个 64 位虚拟地址并送入 SM 内的访存流水线（MIO 队列 → LSU 加载/存储单元 → L1TEX 合并单元）。</p>
+<p>GPU 的片外显存（GDDR6 / HBM）与 L1/L2 缓存子系统并不会逐字节独立响应 32 次零散请求，而是以固定大小的内存块为单位执行突发传输：</p>
+<ul>
+<li><strong>最小 DRAM / L2 传输粒度（Sector）</strong>：<strong>32 B</strong>（8 个 <code>float</code>）；</li>
+<li><strong>L1 / L2 缓存行大小（Cache Line）</strong>：<strong>128 B</strong>（由 4 个连续的 32 B Sector 组成，对应 32 个 <code>float</code>）；</li>
+<li><strong>硬件支持的合并事务宽度</strong>：<strong>32 B、64 B、128 B</strong>。</li>
+</ul>
+<p>当同 Warp 内 32 个线程各自读取 1 个 4 字节 <code>float</code> 时，总有效数据量恰好为：</p>
+<p>\[
+32\text{ threads} \times 4\text{ B/float} = 128\text{ B} = 4 \times 32\text{ B Sector} = 1\text{ Cache Line}
+\]</p>
+<p>如果这 32 个地址在物理/虚拟地址空间中<strong>连续且按 128 B 边界对齐</strong>，LSU / L1TEX 合并单元就会将 32 次标量加载合并为<strong>单次 128 B 缓存行请求（仅需 4 个 32 B Sector，有效字节利用率 100%）</strong>。下图以 8 线程/Warp 为例展示了连续访存如何合并为 2 次 32 B 事务：</p>
+<figure class="book-figure"><img src="../../assets/images/GMEM_coalescing.png" alt="全局内存合并访存示例：同 Warp 内 8 个线程的连续 float 访问被合并为 2 次 32B 突发加载" loading="lazy" /><figcaption>全局内存合并访存示例：同 Warp 内 8 个线程的连续 float 访问被合并为 2 次 32B 突发加载</figcaption></figure>
+<h3 id="为什么-warp-内部地址乱序置换依然可以合并">为什么 Warp 内部地址“乱序置换”依然可以合并？</h3>
+<p>理解硬件合并单元工作方式的一个绝佳检验，就是考虑<strong>同 Warp 内线程交叉访问同一连续区间的场景</strong>：假设 Lane 0 读地址偏移 <code>+12B</code>，Lane 1 读 <code>+0B</code>，Lane 2 读 <code>+28B</code>……只要这 32 个地址构成的<strong>集合</strong>落在同一个 128 B 对齐缓存行内，硬件合并单元在运行时会按地址高位（Tag / Sector Index）进行去重归并，依然只发出那 4 个 32 B Sector 请求，数据返回后再通过交叉开关（Crossbar）分发到对应 Lane 的目标寄存器！</p>
+<figure class="book-figure"><img src="../../assets/images/random_access_coalescing.png" alt="乱序但仍可合并的访存示意：只要同 Warp 内线程访问的目标地址落在同一连续对齐区间内，即便线程序号与地址顺序交错，硬件仍可合并为少量事务" loading="lazy" /><figcaption>乱序但仍可合并的访存示意：只要同 Warp 内线程访问的目标地址落在同一连续对齐区间内，即便线程序号与地址顺序交错，硬件仍可合并为少量事务</figcaption></figure>
+<div class="callout"><p><strong>触发最优 GMEM 合并访存的三条硬件铁律</strong></p>
+<ol>
+<li><strong>同 Warp 协同</strong>：只有<strong>同一个 Warp</strong> 内的 32 条 Lane 在同一条访存指令上生成的地址才会参与合并；跨 Warp 的地址不会合并为单条 LSU 事务。</li>
+<li><strong>地址集合紧凑（Locality）</strong>：合并事务数等于这 32 个地址所覆盖的<strong>不同 32 B Sector 数量</strong>；与 Lane 编号和地址是否严格单调递增无关。</li>
+<li><strong>边界对齐（Alignment）</strong>：若 128 B 连续区间跨过了 128 B / 32 B 边界（例如起始地址偏移 4 字节），硬件就会被迫多拉取 1 个额外的 32 B Sector（变为 5 个 Sector = 160 B，带宽利用率降至 80%）。</li>
+</ol>
+</div>
+<hr>
+<h2 id="3-逐地址解剖为何交换-x-y-带来-64-倍暴涨">3. 逐地址解剖：为何交换 <code>x</code> / <code>y</code> 带来 6.4 倍暴涨？</h2>
+<p>现在把上述硬件规则直接套用到矩阵乘法 $C = \alpha A B + \beta C$（$M = N = K = 4096$，C/C++ 行主序存储）中。考察 <strong>Block (0, 0) 的 Warp 0</strong>（32 条 Lane 记为 $\ell = 0, 1, \dots, 31$）在内层点积循环第 $i$ 步的真实字节地址。</p>
+<h3 id="对比一kernel-1-的灾难性跨行访问">对比一：Kernel 1 的灾难性跨行访问</h3>
+<p>Kernel 1 使用 <code>blockDim(32, 32)</code> 且映射为：</p>
+<pre><code class="hljs language-cpp"><span class="hljs-type">const</span> uint x = blockIdx.x * blockDim.x + threadIdx.x; <span class="hljs-comment">// cRow = ℓ (0..31)</span>
+<span class="hljs-type">const</span> uint y = blockIdx.y * blockDim.y + threadIdx.y; <span class="hljs-comment">// cCol = 0 (固定)</span>
+</code></pre>
+<p>在 Block (0, 0) 的 Warp 0 中，32 条 Lane 的坐标为 <code>(cRow = ℓ, cCol = 0)</code>：</p>
+<ul>
+<li><strong>读取 $A$</strong>：访问 <code>A[ℓ * K + i]</code>，字节地址为 $\text{addr}(A) + 4(\ell \cdot 4096 + i)$。相邻 Lane 之间的地址步长（Stride）高达 <strong>$4096 \times 4\text{ B} = 16\text{ KB}$</strong>！32 条 Lane 分别命中 <strong>32 个完全不同的 32 B Sector</strong>（拉取 $32 \times 32\text{ B} = 1024\text{ B}$，仅使用 $128\text{ B}$，<strong>Sector 利用率仅 12.5%，8 倍带宽浪费</strong>，同时瞬间冲刷 L1 缓存！）。</li>
+<li><strong>读取 $B$</strong>：访问 <code>B[i * N + 0]</code>，所有 32 条 Lane 读取<strong>完全相同的地址</strong>，硬件仅发起 <strong>1 个 32 B Sector</strong> 请求并广播给所有 Lane。</li>
+<li><strong>读写 $C$</strong>：访问 <code>C[ℓ * N + 0]</code>，相邻 Lane 步长同样为 $16\text{ KB}$，读旧 $C$ 与写新 $C$ 各消耗 <strong>32 个 Sector</strong>（共 64 个 Sector）。</li>
+</ul>
+<figure class="book-figure"><img src="../../assets/images/Naive_kernel_mem_coalescing.png" alt="Kernel 1（朴素实现）的非合并访存模式：同 Warp 线程的连续 threadIdx.x 沿矩阵列方向跨行访问 A，导致每次访问跨度为 K 个元素，无法合并" loading="lazy" /><figcaption>Kernel 1（朴素实现）的非合并访存模式：同 Warp 线程的连续 threadIdx.x 沿矩阵列方向跨行访问 A，导致每次访问跨度为 K 个元素，无法合并</figcaption></figure>
+<h3 id="对比二kernel-2-的全合并-广播访问">对比二：Kernel 2 的全合并 + 广播访问</h3>
+<p>Kernel 2 改用一维 <code>blockDim(32 * 32)</code> 并重排索引为：</p>
+<pre><code class="hljs language-cpp"><span class="hljs-type">const</span> <span class="hljs-type">int</span> cRow = blockIdx.x * BLOCKSIZE + (threadIdx.x / BLOCKSIZE); <span class="hljs-comment">// 0 (固定)</span>
+<span class="hljs-type">const</span> <span class="hljs-type">int</span> cCol = blockIdx.y * BLOCKSIZE + (threadIdx.x % BLOCKSIZE); <span class="hljs-comment">// ℓ (0..31)</span>
+</code></pre>
+<p>在 Block (0, 0) 的 Warp 0 中，32 条 Lane 的坐标翻转为 <code>(cRow = 0, cCol = ℓ)</code>：</p>
+<ul>
+<li><strong>读取 $A$</strong>：访问 <code>A[0 * K + i]</code>，所有 32 条 Lane 读取<strong>同一个标量 <code>float</code></strong>！只需 <strong>1 个 32 B Sector</strong> 并向全 Warp 广播；更妙的是，随着循环变量 $i$ 依次递增 $0, 1, \dots, 7$，这连续 8 次迭代全部命中刚才拉进 L1 的同一个 32 B Sector（连续 32 次迭代命中同一条 128 B L1 缓存行）！</li>
+<li><strong>读取 $B$</strong>：访问 <code>B[i * N + ℓ]</code>，字节地址为 $\text{addr}(B) + 4(i \cdot 4096 + \ell)$。相邻 Lane 地址步长恰好为 <strong>4 B</strong>，32 个连续 <code>float</code>（128 B，且因 $N = 4096$ 是 32 的倍数而严格 128 B 对齐）被合并为 <strong>1 次 128 B 请求（仅 4 个 32 B Sector，利用率 100%）</strong>！</li>
+<li><strong>读写 $C$</strong>：访问 <code>C[0 * N + ℓ]</code>，相邻 Lane 步长为 4 B，读旧 $C$ 与写新 $C$ 各仅需 <strong>4 个 Sector（1 次 128 B 合并事务）</strong>！</li>
+</ul>
+<figure class="book-figure"><img src="../../assets/images/Naive_kernel_improved_access.png" alt="Kernel 2 改进后的合并访存模式：同 Warp 线程共享相同的行号（广播读取 A 的同一元素），同时沿列方向连续读取行主序存储的 B 与 C，触发 128B 合并事务" loading="lazy" /><figcaption>Kernel 2 改进后的合并访存模式：同 Warp 线程共享相同的行号（广播读取 A 的同一元素），同时沿列方向连续读取行主序存储的 B 与 C，触发 128B 合并事务</figcaption></figure>
+<h3 id="kernel-1-vs-kernel-2-硬件指标全维度对比rtx-a6000-40963-fp32">Kernel 1 vs Kernel 2 硬件指标全维度对比（RTX A6000, $4096^3$ FP32）</h3>
+<div class="table-wrap"><table>
+<thead>
+<tr>
+<th style="text-align:left">评估维度</th>
+<th style="text-align:left">Kernel 1（朴素映射）</th>
+<th style="text-align:left">Kernel 2（GMEM 合并）</th>
+<th style="text-align:left">变化倍率 / 改善</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td style="text-align:left"><strong>同 Warp 坐标 <code>(cRow, cCol)</code></strong></td>
+<td style="text-align:left"><code>cRow = ℓ</code>（跨行），<code>cCol = const</code></td>
+<td style="text-align:left"><code>cRow = const</code>，<code>cCol = ℓ</code>（同行连续）</td>
+<td style="text-align:left">交换快变维</td>
+</tr>
+<tr>
+<td style="text-align:left"><strong>读 <code>A[cRow*K + i]</code> 步长 / Sector 数</strong></td>
+<td style="text-align:left">步长 16 KB → <strong>32 Sectors</strong>（1,024 B）</td>
+<td style="text-align:left">步长 0 B（广播）→ <strong>1 Sector</strong>（且 8 步复用）</td>
+<td style="text-align:left">削减 32×</td>
+</tr>
+<tr>
+<td style="text-align:left"><strong>读 <code>B[i*N + cCol]</code> 步长 / Sector 数</strong></td>
+<td style="text-align:left">步长 0 B（广播）→ <strong>1 Sector</strong>（32 B）</td>
+<td style="text-align:left">步长 4 B（128B 合并）→ <strong>4 Sectors</strong>（128 B）</td>
+<td style="text-align:left">100% 满载合并</td>
+</tr>
+<tr>
+<td style="text-align:left"><strong>内层单步每 Warp Sector 总数</strong></td>
+<td style="text-align:left"><strong>33 Sectors</strong>（1,056 B）</td>
+<td style="text-align:left"><strong>5 Sectors</strong>（平摊 L1 后仅 <strong>4.125 Sectors</strong>）</td>
+<td style="text-align:left"><strong>削减 6.6× ～ 7.8×</strong></td>
+</tr>
+<tr>
+<td style="text-align:left"><strong>写回 <code>C[cRow*N + cCol]</code> 事务</strong></td>
+<td style="text-align:left">32 + 32 = 64 Sectors（非合并）</td>
+<td style="text-align:left">4 + 4 = 8 Sectors（全合并）</td>
+<td style="text-align:left">削减 8×</td>
+</tr>
+<tr>
+<td style="text-align:left"><strong>实测 GMEM 吞吐量</strong></td>
+<td style="text-align:left">15 GB/s</td>
+<td style="text-align:left"><strong>110 GB/s</strong></td>
+<td style="text-align:left"><strong>7.33×</strong></td>
+</tr>
+<tr>
+<td style="text-align:left"><strong>实测算力（$4096^3$ FP32）</strong></td>
+<td style="text-align:left">309.0 GFLOP/s（1.3% cuBLAS）</td>
+<td style="text-align:left"><strong>1,986.5 GFLOP/s（8.5% cuBLAS）</strong></td>
+<td style="text-align:left"><strong>6.43×</strong></td>
+</tr>
+</tbody>
+</table></div>
+<details class="problem-details"><summary>自测推导：为什么 110 GB/s 的 DRAM 吞吐竟然支撑了 1,986.5 GFLOP/s？</summary><div class="details-body"><p>很多读者看到数据会产生一个极有价值的疑问：</p>
+<blockquote>
+<p>“在 Kernel 2 里，一个 Warp 每迭代一次做 32 次 FMA = <strong>64 FLOPs</strong>，同时要读 128 B 的 <code>B</code> 和 4 B 的 <code>A</code>（共 132 B）。这样算术强度只有 $64 / 132 \approx 0.485\text{ FLOP/B}$。既然实测 DRAM 吞吐只有 110 GB/s，那算力不应该是 $110 \times 0.485 \approx 53\text{ GFLOP/s}$ 吗？怎么能跑到 <strong>1,986.5 GFLOP/s</strong>？！”</p>
+</blockquote>
+<p>答案在于 <strong>L1 与 L2 缓存对 Block 内 32 个 Warp 的隐式复用</strong>：</p>
+<ol>
+<li>一个 $32 \times 32$ 的 Block 包含 <strong>32 个 Warp</strong>（<code>cRow</code> 分别对应 0..31，但所有 32 个 Warp 的 <code>cCol</code> 都是完全相同的 <code>0..31</code>）。</li>
+<li>当这 32 个 Warp 推进到同一迭代步 $i$ 时，<strong>所有 32 个 Warp 读取的是完全相同的 32 个 <code>B[i * N + 0..31]</code> 元素</strong>！只有第一个到达的 Warp 会真正触发未命中并从 L2/DRAM 拉回这 128 B，其余 31 个 Warp 全部直接命中片上 L1 缓存！</li>
+<li>按一个完整 Block 统计单步迭代 $i$ 的<strong>唯一数据量</strong>：
+<ul>
+<li>唯一读取的 $A$ 数据：32 行 × 1 列 = $32 \times 4\text{ B} = 128\text{ B}$；</li>
+<li>唯一读取的 $B$ 数据：1 行 × 32 列 = $32 \times 4\text{ B} = 128\text{ B}$；</li>
+<li>单步总唯一访存量 = $256\text{ B}$，总计算量 = $1024 \times 2 = 2048\text{ FLOPs}$；</li>
+<li><strong>Block 级理想算术强度</strong> = $2048 / 256 = 8\text{ FLOP/B}$。</li>
+</ul>
+</li>
+<li>更进一步，同一时刻运行在 84 个 SM 上的多个 Block 之间还会通过 <strong>6 MB L2 Cache</strong> 共享相同的 $A$ 行块或 $B$ 列块，从而将最终落到片外 DRAM 的实际算术强度抬升至：
+\[\text{AI}_{\text{DRAM, eff}} = \frac{1986.5\text{ GFLOP/s}}{110\text{ GB/s}} \approx 18.06\text{ FLOP/B}\]</li>
+<li>而反观 Kernel 1，由于每个 Warp 在单步 $i$ 都要跨 16 KB 踩踏 32 条不同的缓存行，一个 Block 32 个 Warp 瞬间把整个 L1 缓存打穿并造成 8 倍 Sector 过取（Over-fetch），缓存命中率与有效带宽双双崩溃。</li>
+</ol>
+</div></details>
+<hr>
+<h2 id="4-源码演进与-sass-底层真相">4. 源码演进与 SASS 底层真相</h2>
+<h3 id="完整源码srckernels2kernelglobalmemcoalescecuh">完整源码：<code>src/kernels/2_kernel_global_mem_coalesce.cuh</code></h3>
+<pre><code class="hljs language-cpp"><span class="hljs-meta">#<span class="hljs-keyword">pragma</span> once</span>
+
+<span class="hljs-meta">#<span class="hljs-keyword">include</span> <span class="hljs-string">&lt;cassert&gt;</span></span>
+<span class="hljs-meta">#<span class="hljs-keyword">include</span> <span class="hljs-string">&lt;cstdio&gt;</span></span>
+<span class="hljs-meta">#<span class="hljs-keyword">include</span> <span class="hljs-string">&lt;cstdlib&gt;</span></span>
+<span class="hljs-meta">#<span class="hljs-keyword">include</span> <span class="hljs-string">&lt;cublas_v2.h&gt;</span></span>
+<span class="hljs-meta">#<span class="hljs-keyword">include</span> <span class="hljs-string">&lt;cuda_runtime.h&gt;</span></span>
+
+<span class="hljs-keyword">template</span> &lt;<span class="hljs-type">const</span> uint BLOCKSIZE&gt;
+<span class="hljs-function">__global__ <span class="hljs-type">void</span> <span class="hljs-title">sgemm_global_mem_coalesce</span><span class="hljs-params">(<span class="hljs-type">int</span> M, <span class="hljs-type">int</span> N, <span class="hljs-type">int</span> K, <span class="hljs-type">float</span> alpha,
+                                          <span class="hljs-type">const</span> <span class="hljs-type">float</span> *A, <span class="hljs-type">const</span> <span class="hljs-type">float</span> *B,
+                                          <span class="hljs-type">float</span> beta, <span class="hljs-type">float</span> *C)</span> </span>{
+  <span class="hljs-type">const</span> <span class="hljs-type">int</span> cRow = blockIdx.x * BLOCKSIZE + (threadIdx.x / BLOCKSIZE);
+  <span class="hljs-type">const</span> <span class="hljs-type">int</span> cCol = blockIdx.y * BLOCKSIZE + (threadIdx.x % BLOCKSIZE);
+
+  <span class="hljs-comment">// if statement is necessary to make things work under tile quantization</span>
+  <span class="hljs-keyword">if</span> (cRow &lt; M &amp;&amp; cCol &lt; N) {
+    <span class="hljs-type">float</span> tmp = <span class="hljs-number">0.0</span>;
+    <span class="hljs-keyword">for</span> (<span class="hljs-type">int</span> i = <span class="hljs-number">0</span>; i &lt; K; ++i) {
+      tmp += A[cRow * K + i] * B[i * N + cCol];
+    }
+    C[cRow * N + cCol] = alpha * tmp + beta * C[cRow * N + cCol];
+  }
+}
+</code></pre>
+<p>对应的 Host 启动配置为：</p>
+<pre><code class="hljs language-cpp"><span class="hljs-comment">// gridDim 保持二维不变，覆盖整个 M×N 输出矩阵</span>
+<span class="hljs-function">dim3 <span class="hljs-title">gridDim</span><span class="hljs-params">(CEIL_DIV(M, <span class="hljs-number">32</span>), CEIL_DIV(N, <span class="hljs-number">32</span>))</span></span>;
+<span class="hljs-comment">// blockDim 改为一维 1024 线程（仍为 32 个 Warp）</span>
+<span class="hljs-function">dim3 <span class="hljs-title">blockDim</span><span class="hljs-params">(<span class="hljs-number">32</span> * <span class="hljs-number">32</span>)</span></span>;
+sgemm_global_mem_coalesce&lt;<span class="hljs-number">32</span>&gt;&lt;&lt;&lt;gridDim, blockDim&gt;&gt;&gt;(M, N, K, alpha, A, B, beta, C);
+</code></pre>
+<h3 id="三个容易被忽略的编译器与底层-sass-细节">三个容易被忽略的编译器与底层 SASS 细节</h3>
+<ol>
+<li>
+<p><strong>为什么硬件合并在 SASS 汇编中“隐形”？</strong>
+如果你把 Kernel 1 和 Kernel 2 放进 Godbolt / <code>cuobjdump -sass</code> 对比，会惊讶地发现两者内层循环的访存指令完全相同——都是<strong>标量 32-bit <code>LDG.E</code></strong>，而不是 128-bit 向量指令 <code>LDG.E.128</code>（后者要等到 <a href="../k6-vectorize/">Kernel 6</a> 显式使用 <code>float4</code> 才会出现）。
+原因非常根本：<strong>跨线程合并（Coalescing）是 GPU 硬件 LSU/L1TEX 在运行时（Runtime）动态完成的行为</strong>。矩阵指针 <code>A, B, C</code> 以及步长 <code>K, N</code> 都是运行期传入的参数，编译器无法在编译期静态证明 32 条 Lane 的地址连续且 128B 对齐，因此汇编指令形态完全不变；改变的只是运行时送入 LSU 的 32 个有效地址集合。</p>
+</li>
+<li>
+<p><strong>为什么将 <code>BLOCKSIZE</code> 设为模板常量？</strong>
+当 <code>BLOCKSIZE = 32</code> 作为编译期常量传入时，NVCC 会把 <code>threadIdx.x / 32</code> 和 <code>threadIdx.x % 32</code> 直接降级为单周期的位运算指令（<code>SHR</code> 右移 5 位与 <code>LOP3</code>/按位与 <code>31</code>），完全避免了整数除法在 GPU 上展开为数十条指令的开销。</p>
+</li>
+<li>
+<p><strong>动态循环边界 <code>K</code> 下的编译器部分循环展开（Partial Unrolling）</strong>
+观察 SASS 输出还能发现一个有趣的现象：即便 <code>K</code> 是运行期变量，NVCC 依然会自动将 <code>for (int i = 0; i &lt; K; ++i)</code> 拆解为按步长（例如 4 路）展开的主循环 + 尾部余数循环。这样做的目的是在一个循环迭代内<strong>连续背靠背发射多条无依赖的 <code>LDG.E</code></strong>，在第一条 <code>FFMA</code> 因等待数据返回而触发 <code>Stall Long Scoreboard</code> 之前，利用指令级并行（ILP）提前把多组 <code>A</code>/<code>B</code> 加载请求塞进内存流水线，从而掩盖 L1/L2 延迟。</p>
+</li>
+</ol>
+<details class="problem-details"><summary>自测推导：如果保留 Kernel 1 的 2D blockDim(32, 32)，只交换 threadIdx.x 和 threadIdx.y，效果等价吗？</summary><div class="details-body"><p>假设保持 <code>dim3 blockDim(32, 32)</code>，并将索引写为：</p>
+<pre><code class="hljs language-cpp"><span class="hljs-type">const</span> uint cRow = blockIdx.x * blockDim.y + threadIdx.y;
+<span class="hljs-type">const</span> uint cCol = blockIdx.y * blockDim.x + threadIdx.x;
+</code></pre>
+<p>让我们检查同 Warp（固定 <code>threadIdx.y</code>，<code>threadIdx.x = 0..31</code>）的坐标：</p>
+<ul>
+<li><code>cRow</code> 在同 Warp 内恒定；</li>
+<li><code>cCol</code> 随 <code>threadIdx.x</code> 从 <code>0</code> 连续递增到 <code>31</code>。</li>
+</ul>
+<p>这与 Kernel 2 使用一维 <code>blockDim(32 * 32)</code> 加 <code>/ 32</code>、<code>% 32</code> 产生的 <code>(cRow, cCol)</code> 映射<strong>在数学上 100% 等价</strong>，甚至省去了入口处的两次位运算指令（在 Kernel 开头只执行一次，耗时可忽略）。</p>
+<p>Simon 之所以从 Kernel 2 开始特意改为一维 <code>blockDim(1024)</code>，是为了后续 <a href="../k3-smem-blocking/">Kernel 3</a> ～ <a href="../k10-warptiling/">Kernel 10</a> 铺路——当 Block 分块尺寸 <code>BM × BN</code>（如 <code>128 × 128</code>）与线程数（如 <code>256</code>）解耦，或者加载 <code>As</code>/<code>Bs</code> 时需要与计算阶段采用不同的二维重排形状时，使用一维 <code>threadIdx.x</code> 配合模板常量做显式整除与取模映射会清晰且灵活得多。</p>
+</div></details>
+<hr>
+<h2 id="5-新瓶颈诊断为何仍距-cublas-差-117-倍">5. 新瓶颈诊断：为何仍距 cuBLAS 差 11.7 倍？</h2>
+<p>尽管 Kernel 2 实现了 6.4 倍的飞跃，但 <strong>1,986.5 GFLOP/s 依然只有 cuBLAS（23,249.6 GFLOP/s）的 8.5%</strong>，且 110 GB/s 也远未触及 RTX A6000 的 768 GB/s 显存带宽上限。究竟是什么卡住了 Kernel 2 的咽喉？</p>
+<p>从微架构指令流与存储层级看，Kernel 2 存在两大致命短板：</p>
+<ol>
+<li>
+<p><strong>计算/访存指令比严重失衡（2 <code>LDG.E</code> : 1 <code>FFMA</code>）</strong>
+在内层循环的每一次迭代中，每个线程为了执行 <strong>1 条 <code>FFMA</code>（2 FLOPs）</strong>，都必须先发出 <strong>2 条全局内存加载指令 <code>LDG.E</code></strong>（1 条读 <code>A</code>，1 条读 <code>B</code>）。即使这些请求大概率命中 L1 或 L2 缓存，每一条 <code>LDG.E</code> 依然要排队经过 SM 内的 MIO / LSU / L1TEX 管线，并承担 L1（约 28–33 周期）或 L2（约 200 周期）的访存延迟。结果就是 Warp Scheduler 绝大部分时间都卡在 <strong><code>Stall Long Scoreboard</code></strong>（等待 <code>LDG</code> 返回数据）或 <strong>LSU / MIO 队列拥塞</strong>上，FP32 计算单元（CUDA Core）利用率不到 7%！</p>
+</li>
+<li>
+<p><strong>依赖隐式硬件缓存，缺乏确定性的片上分块复用</strong>
+RTX A6000 每个 SM 的 L1 数据缓存与 Shared Memory 共享总计 128 KB 的片上 SRAM（默认未分配 Shared Memory 时全部给 L1）。但在 Kernel 2 中，每个 Block 高达 1,024 线程，全部依赖硬件 L1 自动替换策略来缓存 $A$ 和 $B$ 的片段：一方面不同 Warp 进度不同会导致缓存行被提前逐出（Thrashing），另一方面硬件依然不得不承受每次访存的地址计算、L1 Tag 比较以及向 L2 穿透的额外流量。</p>
+</li>
+</ol>
+<div class="callout"><p><strong>迈向 Kernel 3 的核心洞察</strong></p>
+<p>Kernel 2 证明了<strong>“怎么读”</strong>（让同 Warp 连续访存以触发 128 B 合并事务）可以瞬间带来 6.4 倍收益；但它没有解决<strong>“读多少次”</strong>的问题——同一个 $32 \times 32$ 矩阵块里的每个元素，仍然通过全局访存路径被重复发起加载请求 32 次。</p>
+<p>在下一章 <strong><a href="../k3-smem-blocking/">Kernel 3：Shared Memory Cache-Blocking</a></strong> 中，我们将把原本寄希望于硬件 L1/L2 隐式缓存的 $32 \times 32$ 子块，<strong>显式搬运到由程序员精确掌控的片上共享内存（<code>__shared__</code> SRAM）中</strong>，让整个 Block 协同加载一次、重复复用 32 次，迈出算术强度工程化跃迁的第一步。</p>
+</div>
+</article>
+      
+      <nav class="chapter-pager" aria-label="章节导航">
+        <a class="pager-card prev" href="../k1-naive/"><span class="pager-dir">← 上一章 (Part 1)</span><span class="pager-title">K1：朴素实现与理论下界</span></a>
+        <a class="pager-card next" href="../k3-smem-blocking/"><span class="pager-dir">下一章 (Part 3) →</span><span class="pager-title">K3：共享内存分块缓存</span></a>
+      </nav>
+    </main>
+    <aside class="toc-sidebar" aria-label="本页目录"><div class="toc-title">本页目录</div><ul class="toc-list"><li class="toc-h2"><a href="#1-硬件执行模型smwarp-scheduler-与线程线性化">1. 硬件执行模型：SM、Warp Scheduler 与线程线性化</a></li><li class="toc-h3"><a href="#多维-blockdim-到线性-threadid-与-warp-的精确映射">多维 blockDim 到线性 threadId 与 Warp 的精确映射</a></li><li class="toc-h2"><a href="#2-全局内存合并机制32b-sector128b-缓存行与运行时合并">2. 全局内存合并机制：32B Sector、128B 缓存行与运行时合并</a></li><li class="toc-h3"><a href="#为什么-warp-内部地址乱序置换依然可以合并">为什么 Warp 内部地址“乱序置换”依然可以合并？</a></li><li class="toc-h2"><a href="#3-逐地址解剖为何交换-x-y-带来-64-倍暴涨">3. 逐地址解剖：为何交换 x / y 带来 6.4 倍暴涨？</a></li><li class="toc-h3"><a href="#对比一kernel-1-的灾难性跨行访问">对比一：Kernel 1 的灾难性跨行访问</a></li><li class="toc-h3"><a href="#对比二kernel-2-的全合并-广播访问">对比二：Kernel 2 的全合并 + 广播访问</a></li><li class="toc-h3"><a href="#kernel-1-vs-kernel-2-硬件指标全维度对比rtx-a6000-40963-fp32">Kernel 1 vs Kernel 2 硬件指标全维度对比（RTX A6000, $4096^3$ FP32）</a></li><li class="toc-h2"><a href="#4-源码演进与-sass-底层真相">4. 源码演进与 SASS 底层真相</a></li><li class="toc-h3"><a href="#完整源码srckernels2kernelglobalmemcoalescecuh">完整源码：src/kernels/2_kernel_global_mem_coalesce.cuh</a></li><li class="toc-h3"><a href="#三个容易被忽略的编译器与底层-sass-细节">三个容易被忽略的编译器与底层 SASS 细节</a></li><li class="toc-h2"><a href="#5-新瓶颈诊断为何仍距-cublas-差-117-倍">5. 新瓶颈诊断：为何仍距 cuBLAS 差 11.7 倍？</a></li></ul></aside>
+  </div>
+  <div class="lightbox" id="imgLightbox" hidden><img id="lightboxImg" src="" alt="" /></div>
+  <script src="../../assets/app.js"></script>
+  <script src="../../assets/widgets.js"></script>
+</body>
+</html>

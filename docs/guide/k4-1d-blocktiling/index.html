@@ -1,0 +1,417 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Kernel 4：1D Blocktiling、编译器优化与算术强度跃升 · 交互精学版 · SGEMM_CUDA</title>
+  <meta name="description" content="8,474 GFLOP/s（36.5% cuBLAS）：单线程多输出寄存器复用、MIO Stall 缓解与循环展开" />
+  <link rel="stylesheet" href="../../assets/styles.css" />
+  <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/highlight.js@11.10.0/styles/github-dark.min.css" />
+  <script>
+    window.MathJax = {
+      tex: { inlineMath: [['$', '$'], ['\\(', '\\)']], displayMath: [['$$', '$$'], ['\\[', '\\]']], processEscapes: true, tags: 'ams' },
+      options: { skipHtmlTags: ['script', 'noscript', 'style', 'textarea', 'pre', 'code'] }
+    };
+  </script>
+  <script id="MathJax-script" async src="https://cdn.jsdelivr.net/npm/mathjax@3/es5/tex-mml-chtml.js"></script>
+</head>
+<body>
+  <div class="progress-bar" id="readProgress"></div>
+  <header class="site-header">
+    <div class="header-left">
+      <button type="button" class="menu-btn" id="menuToggle" aria-label="打开章节目录">☰</button>
+      <a class="brand" href="../index.html">SGEMM_CUDA<span>交互精学版</span></a>
+    </div>
+    <div class="header-right">
+      <nav class="version-switch" aria-label="切换阅读版本">
+        <a href="./" class="active">交互精学版</a>
+        <a href="../../k4-1d-blocktiling/" class="">完整译文版</a>
+      </nav>
+      <a class="icon-btn" href="https://siboehm.com/articles/22/CUDA-MMM" target="_blank" rel="noopener">原著 Worklog ↗</a>
+      <a class="icon-btn" href="https://github.com/Seanium/sgemm-cuda-cn" target="_blank" rel="noopener" aria-label="GitHub 仓库" title="查看 GitHub 仓库">
+        <svg viewBox="0 0 16 16" width="16" height="16" fill="currentColor" aria-hidden="true"><path d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27.68 0 1.36.09 2 .27 1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.013 8.013 0 0016 8c0-4.42-3.58-8-8-8z"/></svg>
+      </a>
+      <button type="button" class="icon-btn" id="themeToggle">☾ 深色</button>
+    </div>
+  </header>
+  <div class="sidebar-backdrop" id="sidebarBackdrop" hidden></div>
+  <div class="page-shell">
+    <aside class="sidebar" id="sidebarNav" aria-label="全书章节导航"><div class="sidebar-group-title">基线与内存优化</div>
+<a class="nav-link" href="../index.html"><span class="nav-part">P0</span><span>总览与基准测试全景</span></a>
+<a class="nav-link" href="../k1-naive/"><span class="nav-part">P1</span><span>K1：朴素实现与理论下界</span></a>
+<a class="nav-link" href="../k2-coalescing/"><span class="nav-part">P2</span><span>K2：Global Memory 合并</span></a>
+<a class="nav-link" href="../k3-smem-blocking/"><span class="nav-part">P3</span><span>K3：共享内存分块缓存</span></a>
+<div class="sidebar-group-title">分块与向量化</div>
+<a class="nav-link active" href="../k4-1d-blocktiling/"><span class="nav-part">P4</span><span>K4：1D Blocktiling</span></a>
+<a class="nav-link" href="../k5-2d-blocktiling/"><span class="nav-part">P5</span><span>K5：2D Blocktiling</span></a>
+<a class="nav-link" href="../k6-vectorize/"><span class="nav-part">P6</span><span>K6：float4 向量化与转置</span></a>
+<div class="sidebar-group-title">进阶调优与前沿</div>
+<a class="nav-link" href="../k7-k8-bank-conflicts/"><span class="nav-part">P7</span><span>K7–K8：Bank Conflict 实测</span></a>
+<a class="nav-link" href="../k9-autotuning/"><span class="nav-part">P8</span><span>K9：模板化自动调优</span></a>
+<a class="nav-link" href="../k10-warptiling/"><span class="nav-part">P9</span><span>K10：Warptiling 三级分块</span></a>
+<a class="nav-link" href="../k11-k12-double-buffering/"><span class="nav-part">P10</span><span>K11–K12：双缓冲与前沿延伸</span></a></aside>
+    <main class="article-wrap">
+      <header class="chapter-header">
+        <div class="chapter-kicker">Part 4 · 交互精学版</div>
+        <h1 class="chapter-title">Kernel 4：1D Blocktiling、编译器优化与算术强度跃升</h1>
+        <p class="chapter-subtitle">8,474 GFLOP/s（36.5% cuBLAS）：单线程多输出寄存器复用、MIO Stall 缓解与循环展开</p>
+        <div class="chapter-meta">
+          <span>原著：<a href="https://github.com/siboehm/SGEMM_CUDA" target="_blank" rel="noopener">siboehm/SGEMM_CUDA ↗</a></span>
+          <span>·</span>
+          <a href="../../k4-1d-blocktiling/">切换至完整译文版 →</a>
+        </div>
+      </header>
+      <article class="prose"><p>Kernel 4 是整个 SGEMM 优化路线中的第一次<strong>架构级范式跃迁</strong>：Kernel 1–3 的核心矛盾都在 Global Memory 与 Shared Memory 之间，而从 Kernel 4 起，优化的主战场正式推进到了 <strong>Shared Memory $\to$ Register File（寄存器文件）</strong> 这一级片上存储层次。通过让每个线程沿 $M$ 维度连续计算 $T_M = 8$ 个输出元素（<strong>1D Blocktiling</strong>），并在寄存器中复用从 <code>Bs</code> 读出的标量值，我们在 RTX A6000（$4096^3$ FP32）上将算力从 Kernel 3 的 <code>2,980.3 GFLOP/s</code>（cuBLAS 的 <code>12.8%</code>）直接拉升至 <code>8,474.7 GFLOP/s</code>（cuBLAS 的 <code>36.5%</code>），单步取得 <strong>2.84×</strong> 加速。</p>
+<h2 id="1-硬件瓶颈回溯为什么启用了-smem-的-kernel-3-仍被锁死在-128">1. 硬件瓶颈回溯：为什么启用了 SMEM 的 Kernel 3 仍被锁死在 12.8%？</h2>
+<p>在进入 Kernel 4 的代码前，必须从 <strong>NVIDIA Ampere（GA102，RTX A6000）SM 微架构</strong>的指令吞吐比例出发，理解为什么 Kernel 3 即使把全部输入都放进了高速片上共享内存，性能依然只有理论峰值的零头：</p>
+<ul>
+<li><strong>FP32 算术吞吐上限</strong>：GA102 单个 SM 包含 4 个处理分区（Sub-partition / Warp Scheduler），每周期可发射并完成 $128$ 次 FP32 <code>FFMA</code> 运算（即每周期 $256\ \text{FLOPs}$，对应 4 个 Warp $\times$ 32 条通道）。</li>
+<li><strong>Shared Memory 带宽与指令吞吐上限</strong>：单个 SM 的 Shared Memory 由 <strong>32 个 4-byte 宽度的 Bank</strong> 构成，每周期最多提供 $32 \times 4 = 128\ \text{bytes}$ 的数据——也就是说，全 SM 每周期最多服务 <strong>1 条无冲突的 32-bit <code>LDS</code> Warp 指令</strong>（为 32 个线程各提供 1 个 <code>float</code>）。</li>
+<li><strong>Kernel 3 的供需剪刀差</strong>：在 Kernel 3 中，每个线程只算 1 个输出元素，内层循环每执行 <strong>1 次 <code>FFMA</code></strong>，就必须从 SMEM 读取 <strong>2 个 <code>float</code></strong>（<code>As</code> 和 <code>Bs</code> 各一次，即 <code>2.0 LDS / FFMA</code>）。</li>
+</ul>
+<p>将 SM 的算力与 SMEM 吞吐做一次硬核比值即可看到触目惊心的上限：</p>
+<p>\[\text{SMEM 带宽决定的算力上限占比} = \frac{32\ \text{floats/cycle (SMEM)}}{2\ \text{floats/FMA} \times 128\ \text{FMA/cycle (FP32)}} = \frac{32}{256} = 12.5\%\]</p>
+<p>回看 Kernel 3 在 RTX A6000 上的实测成绩：<strong><code>2,980.3 GFLOP/s</code>，恰好是 cuBLAS 的 <code>12.8%</code></strong>！这绝非巧合——Kernel 3 已经把 SMEM 的每周期访存通道打满了，所有 Warp 都在 <strong>MIO（Memory Input/Output）指令队列</strong>前排长队等待 <code>LDS</code> 发射。</p>
+<div class="callout takeaway"><p><strong>核心硬件洞察</strong>：Shared Memory 虽比 Global Memory 快一个数量级，但它的带宽依然远低于寄存器文件（Register File 每周期可同时喂饱 4 个 Warp 的全部 3 个 <code>FFMA</code> 源操作数）。要想突破 <code>12.5%</code> 的 SMEM 带宽天花板，唯一出路是<strong>把数据读入寄存器后，在同一线程内反复用于多次 FMA 运算</strong>——也就是提高每线程的输出数量（Thread-level Tiling）。</p>
+</div>
+<h2 id="2-1d-blocktiling-架构与三重坐标映射剖析">2. 1D Blocktiling 架构与三重坐标映射剖析</h2>
+<p>Kernel 4 将一个 Block 负责的输出分块从 $32 \times 32$ 扩大到 $B_M \times B_N = 64 \times 64$，沿 $K$ 维的滑窗厚度设为 $B_K = 8$，同时令每个线程沿列方向负责计算 $T_M = 8$ 个连续结果元素：</p>
+<ul>
+<li><strong>模板与启动参数</strong>：<code>BM = 64</code>, <code>BN = 64</code>, <code>BK = 8</code>, <code>TM = 8</code></li>
+<li><strong>每 Block 线程数</strong>：<code>blockDim.x = (BM * BN) / TM = (64 * 64) / 8 = 512</code>（即 <strong>16 个 Warp</strong>）</li>
+<li><strong>每 Block SMEM 占用</strong>：<code>(BM * BK + BK * BN) * 4 = (64*8 + 8*64) * 4 = 4,096 B = 4 KB</code>（反而只有 Kernel 3 的一半！）</li>
+</ul>
+<figure class="book-figure"><img src="../../assets/images/kernel_4_1D_blocktiling.png" alt="Kernel 4 的 1D Blocktiling 分块层次与双线程访存示意图：上部分为沿 K 维度滑动的外层 Block Tile，下部分用橙色与红色高亮相邻线程在内层循环中共享 As 行、读取 Bs 相邻列、并在寄存器中累加 TM=8 个结果" loading="lazy" /><figcaption>Kernel 4 的 1D Blocktiling 分块层次与双线程访存示意图：上部分为沿 K 维度滑动的外层 Block Tile，下部分用橙色与红色高亮相邻线程在内层循环中共享 As 行、读取 Bs 相邻列、并在寄存器中累加 TM=8 个结果</figcaption></figure>
+<p>细看图中下半部分的橙色线程 <code>(threadRow=1, threadCol=0)</code> 与红色线程 <code>(threadRow=1, threadCol=1)</code>，Kernel 4 最精妙之处在于<strong>同一组 512 个线程在三个执行阶段采用了两套不同的二维坐标视图</strong>：</p>
+<div class="table-wrap"><table>
+<thead>
+<tr>
+<th style="text-align:left">执行阶段</th>
+<th style="text-align:left">线程坐标映射公式</th>
+<th style="text-align:left">单线程任务量</th>
+<th style="text-align:left">硬件访存特性（单 Warp = 32 线程）</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td style="text-align:left"><strong>1. 加载 <code>A</code> $\to$ <code>As</code></strong></td>
+<td style="text-align:left"><code>innerRowA = tid / 8</code> (<code>0..63</code>)<br><code>innerColA = tid % 8</code> (<code>0..7</code>)</td>
+<td style="text-align:left">搬运 <strong>1 个 <code>float</code></strong><br>(<code>BM*BK == 512</code>)</td>
+<td style="text-align:left">GMEM 侧每 8 线程连续读 32B（命中 1 个 L2 sector，1 Warp 触发 4 个 32B sector，L2 零浪费）；SMEM 侧 <code>tid</code> 线性写入 Banks <code>0..31</code>（<strong>0 Bank Conflict</strong>）</td>
+</tr>
+<tr>
+<td style="text-align:left"><strong>2. 加载 <code>B</code> $\to$ <code>Bs</code></strong></td>
+<td style="text-align:left"><code>innerRowB = tid / 64</code> (<code>0..7</code>)<br><code>innerColB = tid % 64</code> (<code>0..63</code>)</td>
+<td style="text-align:left">搬运 <strong>1 个 <code>float</code></strong><br>(<code>BK*BN == 512</code>)</td>
+<td style="text-align:left">GMEM 侧 32 线程连续读 <strong>128B</strong>（1 条完整 L1 Cache Line / 4 个连续 L2 sector，100% 合并）；SMEM 侧线性写入 Banks <code>0..31</code>（<strong>0 Bank Conflict</strong>）</td>
+</tr>
+<tr>
+<td style="text-align:left"><strong>3. 内层计算 <code>As × Bs</code></strong></td>
+<td style="text-align:left"><code>threadRow = tid / 64</code> (<code>0..7</code>)<br><code>threadCol = tid % 64</code> (<code>0..63</code>)</td>
+<td style="text-align:left">每个 <code>dotIdx</code> 读 <strong>1 个 <code>Bs</code> + 8 个 <code>As</code></strong>，执行 <strong>8 次 FMA</strong></td>
+<td style="text-align:left">同一 Warp 内 32 线程 <code>threadRow</code> 相同、<code>threadCol</code> 连续：<br>• 读 <code>Bs[dotIdx*64 + threadCol]</code>：Bank 编号 <code>(dotIdx*64 + lane) % 32 = lane</code>，<strong>32 路无冲突</strong><br>• 读 <code>As[(threadRow*8 + resIdx)*8 + dotIdx]</code>：32 线程访问<strong>同一地址</strong>，触发硬件 <strong>32-way Broadcast，0 冲突</strong></td>
+</tr>
+<tr>
+<td style="text-align:left"><strong>4. 写回 <code>C</code></strong></td>
+<td style="text-align:left">同阶段 3 (<code>threadRow</code>, <code>threadCol</code>)</td>
+<td style="text-align:left">读写并更新 <strong>8 个 <code>float</code></strong></td>
+<td style="text-align:left">每次 <code>resIdx</code> 迭代，32 线程写入 <code>C</code> 同一行连续 32 个 <code>float</code>（<strong>128B 100% 合并写回</strong>）</td>
+</tr>
+</tbody>
+</table></div>
+<h3 id="隐藏的-30-性能彩蛋grid-坐标与-l2-缓存空间局部性">隐藏的 30% 性能彩蛋：Grid 坐标与 L2 缓存空间局部性</h3>
+<p>源码 <code>4_kernel_1D_blocktiling.cuh</code> 开头有一段极易被忽略的工程注释：</p>
+<pre><code class="hljs language-cpp"><span class="hljs-type">const</span> uint cRow = blockIdx.y;
+<span class="hljs-type">const</span> uint cCol = blockIdx.x;
+</code></pre>
+<p>配合 <code>runner.cu</code> 中的 <code>dim3 gridDim(CEIL_DIV(N, BN), CEIL_DIV(M, BM))</code>，为什么将 <code>cRow</code> 绑定到 <code>blockIdx.y</code>、<code>cCol</code> 绑定到 <code>blockIdx.x</code> 比反过来快 <strong>~30%</strong>？</p>
+<ul>
+<li>CUDA 的 GigaThread 引擎按 <strong><code>blockIdx.x</code> 最快变化</strong>的线性顺序（<code>blockIdx.x + blockIdx.y * gridDim.x</code>）向各个 SM 派发线程块。</li>
+<li>当 <code>cCol = blockIdx.x</code> 时，同一时刻并发执行的一波线程块具有<strong>相同的 <code>cRow</code></strong> 与<strong>连续的 <code>cCol = 0, 1, 2, ...</code></strong>：
+<ol>
+<li>它们在每一轮 <code>bkIdx</code> 中读取的都是 <code>A</code> 矩阵的<strong>同一块 <code>BM × BK</code> 数据</strong>，首次加载进 L2 后其余并发 Block 全部 L2 命中；</li>
+<li>它们在 <code>B</code> 矩阵中读取的是同一批行上相邻的列块 <code>cCol * BN</code>，在行主序内存中地址紧邻，拥有极佳的 L2 缓存行空间局部性与 DRAM Row Buffer 命中率。</li>
+</ol>
+</li>
+<li>反之若把 <code>x</code> 与 <code>y</code> 对调，连续调度的 Block 在 <code>A</code> 中以大跨距 <code>BM * K * 4</code> 字节跳跃，且虽然共享 <code>B</code> 的列带，但 <code>B</code> 每行宽度为 <code>N</code>，跨度远不如连续扫 <code>B</code> 行与共享 <code>A</code> 块友好，实测大矩阵性能直接掉三成。</li>
+</ul>
+<details class="problem-details"><summary>自测推导：如果将 BK 从 8 改为 16（保持 BM=BN=64, TM=8），代码哪里会失败？应如何修改？</summary><div class="details-body"><p>在 <code>4_kernel_1D_blocktiling.cuh</code> 中：</p>
+<ul>
+<li><code>blockDim.x = (BM * BN) / TM = (64 * 64) / 8 = 512</code>。</li>
+<li>若 <code>BK = 16</code>，则 <code>BM * BK = 64 * 16 = 1024 != 512</code>，<code>BN * BK = 64 * 16 = 1024 != 512</code>，代码中的 <code>assert(BM * BK == blockDim.x)</code> 与 <code>assert(BN * BK == blockDim.x)</code> 会立刻触发断言失败。</li>
+<li><strong>修复方式</strong>：需要让每个线程在 GMEM $\to$ SMEM 搬运阶段增加一个步长循环（<code>strideA = blockDim.x / BK</code>, <code>strideB = blockDim.x / BN</code>），每线程搬运 <code>(BM * BK) / blockDim.x = 2</code> 个元素——这正是源码中 <code>// todo: adjust this to each thread to load multiple entries</code> 所指的改动，并将在 Kernel 5 中正式落地。</li>
+</ul>
+</div></details>
+<h2 id="3-完整数学推导访存比算术强度与-ga102-占用率">3. 完整数学推导：访存比、算术强度与 GA102 占用率</h2>
+<h3 id="31-逐结果访存量与两级算术强度kernel-3-vs-kernel-4">3.1 逐结果访存量与两级算术强度（Kernel 3 vs Kernel 4）</h3>
+<p>设矩阵内维为 $K$，每个 <code>float</code> 占 $4\ \text{bytes}$，一次 FMA 计 $2\ \text{FLOPs}$：</p>
+<ol>
+<li>
+<p><strong>GMEM 级算术强度（以单个 Block Tile 滑过 $B_K$ 步为单元）</strong>：</p>
+<ul>
+<li>单步外层迭代的总浮点运算量：$2 \cdot B_M \cdot B_N \cdot B_K\ \text{FLOPs}$。</li>
+<li>单步外层迭代从 GMEM 搬入 SMEM 的字节数：$4 \cdot (B_M B_K + B_N B_K)\ \text{Bytes}$。</li>
+<li>两者相除，$B_K$ 精确约掉：
+\[\text{AI}_{\text{GMEM}} = \frac{2 B_M B_N B_K}{4(B_M + B_N) B_K} = \frac{B_M B_N}{2(B_M + B_N)}\ \text{FLOP/Byte}\]</li>
+<li>代入 Kernel 3（$B_M = B_N = 32$）：$\text{AI}_{\text{GMEM}} = \frac{1024}{128} = \mathbf{8.0\ \text{FLOP/Byte}}$（每结果 $K/16$ 次 GMEM 读）。</li>
+<li>代入 Kernel 4（$B_M = B_N = 64$）：$\text{AI}_{\text{GMEM}} = \frac{4096}{256} = \mathbf{16.0\ \text{FLOP/Byte}}$（每结果 $K/32$ 次 GMEM 读，<strong>翻倍</strong>）。</li>
+</ul>
+</li>
+<li>
+<p><strong>SMEM 级算术强度（以单个线程完成一个 <code>dotIdx</code> 为单元）</strong>：</p>
+<ul>
+<li>每个线程计算 $T_M$ 个结果，在每个 <code>dotIdx</code> 步执行 $T_M$ 次 FMA（$2 T_M\ \text{FLOPs}$），仅需读取 <strong>1 次 <code>Bs</code> + $T_M$ 次 <code>As</code></strong>，共 $4(T_M + 1)\ \text{Bytes}$：
+\[\text{AI}_{\text{SMEM}} = \frac{2 T_M}{4(T_M + 1)} = \frac{T_M}{2(T_M + 1)}\ \text{FLOP/Byte}, \qquad \frac{\text{SMEM Loads}}{\text{FMA}} = \frac{T_M + 1}{T_M} = 1 + \frac{1}{T_M}\]</li>
+<li>代入 Kernel 3（$T_M = 1$）：$\text{AI}_{\text{SMEM}} = \mathbf{0.25\ \text{FLOP/Byte}}$，每次 FMA 需要 <strong>$2.00$</strong> 次 SMEM 读（每结果 $2K$ 次）。</li>
+<li>代入 Kernel 4（$T_M = 8$）：$\text{AI}_{\text{SMEM}} = \frac{8}{18} \approx \mathbf{0.444\ \text{FLOP/Byte}}$，每次 FMA 降至 <strong>$\frac{9}{8} = 1.125$</strong> 次 SMEM 读（每结果 $\frac{9}{8}K$ 次），SMEM 访存压力直降 <strong>43.75%</strong>！</li>
+</ul>
+</li>
+</ol>
+<div class="table-wrap"><table>
+<thead>
+<tr>
+<th style="text-align:left">关键指标（RTX A6000, $4096^3$ FP32）</th>
+<th style="text-align:center">Kernel 3（SMEM Blocking）</th>
+<th style="text-align:center">Kernel 4（1D Blocktiling）</th>
+<th style="text-align:center">变化幅度</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td style="text-align:left">Block 输出分块 $B_M \times B_N$</td>
+<td style="text-align:center">$32 \times 32$</td>
+<td style="text-align:center">$64 \times 64$</td>
+<td style="text-align:center"><strong>4.0×</strong> 面积</td>
+</tr>
+<tr>
+<td style="text-align:left">$K$ 维分块 $B_K$ / 线程分块 $T_M$</td>
+<td style="text-align:center">$B_K = 32,\ T_M = 1$</td>
+<td style="text-align:center">$B_K = 8,\ T_M = 8$</td>
+<td style="text-align:center">每线程 8× 输出</td>
+</tr>
+<tr>
+<td style="text-align:left">每 Block 线程数 / Warp 数</td>
+<td style="text-align:center"><code>1024</code>（32 Warps）</td>
+<td style="text-align:center"><code>512</code>（16 Warps）</td>
+<td style="text-align:center">减半（提升块级调度弹性）</td>
+</tr>
+<tr>
+<td style="text-align:left">每 Block SMEM 占用</td>
+<td style="text-align:center"><code>8 KB</code></td>
+<td style="text-align:center"><code>4 KB</code></td>
+<td style="text-align:center"><strong>减半</strong></td>
+</tr>
+<tr>
+<td style="text-align:left">每结果 GMEM 读取次数</td>
+<td style="text-align:center">$K / 16$</td>
+<td style="text-align:center">$K / 32$</td>
+<td style="text-align:center"><strong>-50.0%</strong></td>
+</tr>
+<tr>
+<td style="text-align:left">每结果 SMEM 读取次数</td>
+<td style="text-align:center">$2K$</td>
+<td style="text-align:center">$1.125K$</td>
+<td style="text-align:center"><strong>-43.8%</strong></td>
+</tr>
+<tr>
+<td style="text-align:left">GMEM 算术强度（FLOP/Byte）</td>
+<td style="text-align:center"><code>8.0</code></td>
+<td style="text-align:center"><code>16.0</code></td>
+<td style="text-align:center"><strong>2.00×</strong></td>
+</tr>
+<tr>
+<td style="text-align:left">SMEM 算术强度（FLOP/Byte）</td>
+<td style="text-align:center"><code>0.250</code></td>
+<td style="text-align:center"><code>0.444</code></td>
+<td style="text-align:center"><strong>1.78×</strong></td>
+</tr>
+<tr>
+<td style="text-align:left">实测算力（README 统一基准）</td>
+<td style="text-align:center"><code>2,980.3 GFLOP/s</code></td>
+<td style="text-align:center"><code>8,474.7 GFLOP/s</code></td>
+<td style="text-align:center"><strong>2.84×</strong></td>
+</tr>
+<tr>
+<td style="text-align:left">相对 cuBLAS 性能占比</td>
+<td style="text-align:center"><code>12.8%</code></td>
+<td style="text-align:center"><code>36.5%</code></td>
+<td style="text-align:center"><strong>+23.7 pp</strong></td>
+</tr>
+</tbody>
+</table></div>
+<blockquote>
+<p>细心的读者可能注意到：SMEM 访存减少 1.78×，为什么实测性能却暴涨了 <strong>2.84×</strong>（原文早期测量为 2.2×）？除了 SMEM 访存比下降，还有三大叠加红利：（1）<strong>Grid 映射调整带来约 30% 的 L2 局部性红利</strong>；（2）<strong>GMEM 读取量减半</strong>，大幅削减了 <code>Stall Long Scoreboard</code>；（3）<strong>每 Block 线程数从 1024 降到 512</strong>，在 GA102（每 SM 上限 1,536 线程）上可以同时驻留多个 Block，消除单 Block 同步屏障时的整 SM 空转！</p>
+</blockquote>
+<h3 id="32-rtx-a6000ga102-sm86sm-占用率occupancy精确核算">3.2 RTX A6000（GA102, sm_86）SM 占用率（Occupancy）精确核算</h3>
+<p>在 GA102 上，每个 SM 的硬性资源上限为：<strong>1,536 线程（48 Warps）</strong>、<strong>16 个活跃 Block</strong>、<strong>65,536 个 32-bit 寄存器</strong>、<strong>最高 100 KB SMEM</strong>。对 Kernel 4（<code>blockDim.x = 512</code>, <code>SMEM = 4 KB</code>）逐项核算：</p>
+<ol>
+<li><strong>线程数上限</strong>：$\lfloor 1536 / 512 \rfloor = \mathbf{3\ \text{Blocks/SM}}$（$1536 / 1536 = \mathbf{100\%}$ 理论占用率；对比 Kernel 3 的 <code>1024</code> 线程/Block 最多只能放 1 个 Block，占用率被硬锁在 $1024/1536 = 66.7\%$！）。</li>
+<li><strong>SMEM 上限</strong>：$\lfloor 100\,\text{KB} / 4\,\text{KB} \rfloor = 25 \to$ 不构成瓶颈。</li>
+<li><strong>寄存器上限</strong>：每线程需要 8 个寄存器存 <code>threadResults[8]</code>，加上 <code>tmpB</code>、全局/共享指针、坐标变量以及循环展开后的临时寄存器，通常落在 <strong>32–44 寄存器/线程</strong> 区间：
+<ul>
+<li>若编译后为 <strong>$\le 40$ 寄存器/线程</strong>（按 Warp 粒度对齐）：每 Block 占用 $\le 20,480$ 寄存器，$\lfloor 65536 / 20480 \rfloor = \mathbf{3\ \text{Blocks/SM}}$（<strong>100% Occupancy</strong>）；</li>
+<li>若展开后达到 <strong>44–64 寄存器/线程</strong>：降为 <strong>2 Blocks/SM</strong>（1,024 线程，<strong>66.7% Occupancy</strong>），且即便在 2 Blocks/SM 下，两个独立 Block 交错执行也能完全消除 Kernel 3 中单个 1024 线程 Block 撞上 <code>__syncthreads()</code> 时的流水线气泡！</li>
+</ul>
+</li>
+</ol>
+<h2 id="4-nsight-compute-profiler-停顿剖析">4. Nsight Compute Profiler 停顿剖析</h2>
+<p>来看看 Kernel 4 在 Nsight Compute 中的 Warp Stall 统计图——<strong>务必注意横轴量程已经缩至 <code>0.0–8.0</code> 周期</strong>，相比 Kernel 3 的几十个周期已大幅收敛：</p>
+<figure class="book-figure"><img src="../../assets/images/Kernel_4_profiler_warp_stalls.png" alt="Kernel 4 的 Nsight Compute Warp 状态统计：Stall MIO Throttle 约为 7.2 周期仍居首位，其次为 Stall Long Scoreboard 约 4.65 周期、Stall Barrier 约 2.65 周期、Stall Not Selected 约 2.3 周期" loading="lazy" /><figcaption>Kernel 4 的 Nsight Compute Warp 状态统计：Stall MIO Throttle 约为 7.2 周期仍居首位，其次为 Stall Long Scoreboard 约 4.65 周期、Stall Barrier 约 2.65 周期、Stall Not Selected 约 2.3 周期</figcaption></figure>
+<p>逐条解码这份硬件诊断报告：</p>
+<ul>
+<li><strong><code>Stall MIO Throttle</code>（~7.2 周期，仍排第 1）</strong>：虽然每 FMA 的 SMEM 读取已从 <code>2.0</code> 压低到 <code>1.125</code>，但请看绝对比例——<strong><code>LDS</code> 指令条数仍然多于 <code>FFMA</code> 指令条数</strong>！更关键的是，尽管读取 <code>As</code> 时同 Warp 32 线程命中硬件 Broadcast（不争抢多个 Bank），它仍然会向 MIO 管道发射一条完整的 <code>LDS</code> 指令并占满 MIO 请求队列。</li>
+<li><strong><code>Stall Long Scoreboard</code>（~4.65 周期，排第 2）</strong>：这是线程在等待 GMEM $\to$ 寄存器的 <code>LDG</code> 数据返回（以便写入 <code>As</code>/<code>Bs</code>）的停顿。由于 <code>BK = 8</code> 较薄，每轮搬运后的计算时间短，且没有双缓冲（Double Buffering）隐藏外层访存延迟，这部分停顿立刻浮出水面。</li>
+<li><strong><code>Stall Barrier</code>（~2.65 周期，排第 3）</strong>：外层 <code>K / 8</code> 次迭代中每次有 2 个 <code>__syncthreads()</code>，总计 <code>K / 4</code> 次块内同步（是 Kernel 3 的 4 倍频次），不过由于多 Block 驻留同一个 SM，一个 Block 等屏障时调度器可以切换到另一个 Block，所以均摊停顿并不算致命。</li>
+<li><strong><code>Stall Not Selected</code>（~2.3 周期）与 <code>Selected</code>（1.0 周期）</strong>：这是一个非常积极的信号——说明每个周期都有多个 Warp 处于就绪状态竞争 Warp Scheduler，证明延迟隐藏能力较 Kernel 3 已大幅改善。</li>
+</ul>
+<h2 id="5-编译器优化透视循环展开冗余消除与-sass-向量化真相">5. 编译器优化透视：循环展开、冗余消除与 SASS 向量化真相</h2>
+<p>原文的“编译器优化旁注”抛出了一个非常经典的反直觉实验：如果我们<strong>不手动把 <code>dotIdx</code> 放到外层，也不显式声明 <code>Btmp</code></strong>，而是写成下面这样朴素的嵌套循环：</p>
+<pre><code class="hljs language-cpp"><span class="hljs-keyword">for</span> (uint resIdx = <span class="hljs-number">0</span>; resIdx &lt; TM; ++resIdx) {
+  <span class="hljs-keyword">for</span> (uint dotIdx = <span class="hljs-number">0</span>; dotIdx &lt; BK; ++dotIdx) {
+    threadResults[resIdx] +=
+      As[(threadRow * TM + resIdx) * BK + dotIdx] * Bs[dotIdx * BN + threadCol];
+  }
+}
+</code></pre>
+<p>字面上这会产生 $8 \times 8 \times 2 = 128$ 次 SMEM 加载（而非优化版的 $8 \times (1 + 8) = 72$ 次），但实测性能纹丝不动。为什么？</p>
+<h3 id="51-ptx-级静态完全展开-公共子表达式消除cse">5.1 PTX 级：静态完全展开 + 公共子表达式消除（CSE）</h3>
+<p>因为 <code>TM = 8</code> 和 <code>BK = 8</code> 都是编译期模板常量，<code>nvcc</code> 前端将两重循环全部展开（Full Unroll），把所有动态索引折叠成相对于基址寄存器 <code>%r8</code> 和 <code>%r9</code> 的<strong>静态字节偏移</strong>。随后优化器识别出内层循环间不存在对 <code>Bs</code> 的写操作，直接把第一轮加载到浮点寄存器 <code>%f45, %f48, %f51, ..., %f66</code> 的 8 个 <code>Bs</code> 元素在后 7 轮（<code>resIdx = 1..7</code>）中全部复用，硬生生把 128 次 <code>ld.shared.f32</code> 删减回了 <strong>72 次</strong>！</p>
+<h3 id="52-sass-级精确核对字节偏移与-lds128-向量化方向">5.2 SASS 级：精确核对字节偏移与 <code>LDS.128</code> 向量化方向</h3>
+<p>让我们把原文中 PTX 与 SASS 的字节偏移放在一起做一次严谨的底层地址核算（这也是许多读者容易看混的地方）：</p>
+<div class="table-wrap"><table>
+<thead>
+<tr>
+<th style="text-align:left">汇编基址</th>
+<th style="text-align:left">字节偏移序列</th>
+<th style="text-align:left">偏移步长</th>
+<th style="text-align:left">对应的共享内存数组与访存模式</th>
+<th style="text-align:left">SASS 指令</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td style="text-align:left">PTX <code>[%r9]</code><br>SASS <code>[R35.X4+...]</code></td>
+<td style="text-align:left"><code>0, +256, +512, ..., +1792</code><br><code>+0x800, +0x900, +0xb00, +0xd00</code></td>
+<td style="text-align:left"><strong><code>256 B = 0x100</code></strong><br>(<code>BN * 4 = 64 * 4</code>)</td>
+<td style="text-align:left"><strong><code>Bs[dotIdx * BN + threadCol]</code></strong><br>沿 <code>dotIdx</code> 跨行读取同一列，地址间隔 256 字节，<strong>不连续</strong></td>
+<td style="text-align:left">只能发射 32-bit 标量 <strong><code>LDS</code></strong></td>
+</tr>
+<tr>
+<td style="text-align:left">PTX <code>[%r8]</code><br>SASS <code>[R2+...]</code></td>
+<td style="text-align:left">行内：<code>0, +4, +8, +12, +16, +20, +24, +28</code><br>行间：<code>+0x20, +0x40, +0x60, +0x80</code></td>
+<td style="text-align:left">行内 <strong><code>4 B</code></strong>（连续！）<br>行间 <strong><code>32 B = 0x20</code></strong> (<code>BK * 4 = 8 * 4</code>)</td>
+<td style="text-align:left"><strong><code>As[(threadRow*TM + resIdx)*BK + dotIdx]</code></strong><br>同一行内 <code>dotIdx=0..7</code> 连续存放，满足 16 字节对齐</td>
+<td style="text-align:left"><code>ptxas</code> 自动合并为 128-bit <strong><code>LDS.128</code></strong>！</td>
+</tr>
+</tbody>
+</table></div>
+<div class="callout algorithm"><p><strong>硬件级纠偏与架构前瞻</strong>：仔细核对步长即可看出，原文在 SASS 代码片段末尾的注释把 <code>As</code> 和 <code>Bs</code> 写反了——偏移步长为 <code>0x20</code>（<code>32 B = BK * 4</code>）的 <code>LDS.128</code> 实际上是在向量化读取 <strong><code>As</code> 每一行里连续的 4 个 <code>dotIdx</code> 元素</strong>，而步长为 <code>0x100</code>（<code>256 B = BN * 4</code>）的标量 <code>LDS</code> 是在跨行读取 <strong><code>Bs</code></strong>。更重要的是，理解了这个对齐规律后，你就能瞬间明白后面 <strong>Kernel 6</strong> 的核心思想：当进入 2D Blocktiling（<code>dotIdx</code> 在外、<code>resIdxM</code>/<code>resIdxN</code> 在内）后，<code>Bs</code> 沿 <code>resIdxN</code> 变连续了（可发 <code>LDS.128</code>），反而是 <code>As</code> 沿 <code>resIdxM</code> 变成了跨行步长 <code>BK</code>——因此 Kernel 6 才必须把 <code>As</code> <strong>转置</strong>存入共享内存，从而让 <code>As</code> 和 <code>Bs</code> 两侧同时享受 <code>LDS.128</code>！</p>
+</div>
+<details class="problem-details"><summary>自测推导：既然编译器会自动展开并消除冗余 SMEM 读取，为什么在工程实践中仍推荐把 dotIdx 放外层、显式复用 Btmp？</summary><div class="details-body"><p>有两个关键的微架构原因：</p>
+<ol>
+<li><strong>寄存器峰值寿命（Register Live Range）更短</strong>：
+<ul>
+<li>在 <code>resIdx</code>-外层写法中，编译器必须同时把一整列 <code>BK = 8</code> 个 <code>Bs</code> 元素全部存活在 8 个寄存器（<code>%f45..%f66</code>）里，直到第 8 轮 <code>resIdx</code> 全部算完才能释放；如果将来把 <code>BK</code> 调大到 <code>16</code> 或 <code>32</code>，寄存器压力会随 <code>BK</code> 线性暴涨，极易触发 <strong>Register Spilling（溢出到本地内存）</strong>！</li>
+<li>在 <code>dotIdx</code>-外层写法中，每次外层迭代只需在 <code>tmpB</code> 里存活 <strong>1 个</strong> <code>Bs</code> 寄存器，用完即弃，寄存器占用与 <code>BK</code> 完全无关！</li>
+</ul>
+</li>
+<li><strong>代码结构直接对接 2D 外积（Outer Product）</strong>：将 <code>dotIdx</code> 放在外层正是 Kernel 5（2D Blocktiling）中“每个 <code>k</code> 步加载一条 <code>regM[TM]</code> 与一条 <code>regN[TN]</code> 并做外积累加”的标准范式。</li>
+</ol>
+</div></details>
+<h2 id="6-走向-2d-blocktiling为什么正方形线程块严格优于-1d-列块">6. 走向 2D Blocktiling：为什么正方形线程块严格优于 1D 列块？</h2>
+<p>既然 <code>Stall MIO Throttle</code> 依然是头号瓶颈，我们能否继续把 1D Blocktiling 的 $T_M$ 拉大（例如 $T_M = 16, 32, 64$）来彻底消灭 SMEM 瓶颈？</p>
+<p><strong>数学给出了一条冷酷的下界</strong>：在 1D Blocktiling（线程块形状 $T_M \times 1$）中，每次 FMA 所需的 SMEM 读取次数为：</p>
+<p>\[\frac{\text{SMEM Loads}}{\text{FMA}} = \frac{T_M + 1}{T_M} = 1 + \frac{1}{T_M} > 1 \quad (\forall\, T_M \ge 1)\]</p>
+<p>也就是说，<strong>无论你把 $T_M$ 扩大到多大（哪怕把寄存器全耗光），1D Blocktiling 的 SMEM 访存/FMA 比永远不可能低于 <code>1.0</code></strong>！因为 <code>As</code> 的每一个元素读进来后只乘了 1 个 <code>Bs</code> 元素就被丢弃，完全没有在 $N$ 维度上复用。</p>
+<p>要突破 <code>1.0</code> 的数学屏障，就必须同时在 $M$ 和 $N$ 两个维度上扩展线程块至 <strong>$T_M \times T_N$</strong>（2D Thread Tile）。下面两张图用 $7 \times 7$ 矩阵直观对比了每线程算 4 个结果时 <strong>1D 列状（$4 \times 1$）</strong> 与 <strong>2D 正方形（$2 \times 2$）</strong> 的访存差异：</p>
+<figure class="book-figure"><img src="../../assets/images/1d_warp_tiling.png" alt="1D 列状线程分块（4×1）在 7×7 矩阵中的访存量：需从 A 读 28 次、从 B 读 7 次、对 C 读写各 4 次，折合每个结果 9.75 次加载与 1 次存储" loading="lazy" /><figcaption>1D 列状线程分块（4×1）在 7×7 矩阵中的访存量：需从 A 读 28 次、从 B 读 7 次、对 C 读写各 4 次，折合每个结果 9.75 次加载与 1 次存储</figcaption></figure>
+<figure class="book-figure"><img src="../../assets/images/raising_arith_inten.png" alt="1×1 单结果与 2×2 正方形线程分块在 7×7 矩阵中的访存对比：1×1 需每结果 15 次加载与 1 次存储；2×2 仅需从 A、B 各读 14 次，折合每结果 8 次加载与 1 次存储" loading="lazy" /><figcaption>1×1 单结果与 2×2 正方形线程分块在 7×7 矩阵中的访存对比：1×1 需每结果 15 次加载与 1 次存储；2×2 仅需从 A、B 各读 14 次，折合每结果 8 次加载与 1 次存储</figcaption></figure>
+<h3 id="均值不等式am-gm最优形状证明">均值不等式（AM-GM）最优形状证明</h3>
+<p>设单个线程在寄存器中维护 $S = T_M \times T_N$ 个累加器（固定寄存器输出面积 $S$），则在每个 $k$ 步中，读取 $T_M$ 个 <code>As</code> 元素与 $T_N$ 个 <code>Bs</code> 元素即可完成 $T_M T_N$ 次 FMA。每 FMA 所需的 SMEM 读取次数为：</p>
+<p>\[R(T_M, T_N) = \frac{T_M + T_N}{T_M T_N} = \frac{1}{T_N} + \frac{1}{T_M} \ge \frac{2}{\sqrt{T_M T_N}} = \frac{2}{\sqrt{S}}\]</p>
+<p>由 <strong>AM-GM 不等式</strong>，当且仅当 <strong>$T_M = T_N = \sqrt{S}$（正方形分块）</strong> 时取到全局最小值！下表直观展示了同样寄存器代价下 1D 与 2D 的悬殊差距：</p>
+<div class="table-wrap"><table>
+<thead>
+<tr>
+<th style="text-align:center">线程分块形状 $T_M \times T_N$</th>
+<th style="text-align:left">所属版本 / 图示</th>
+<th style="text-align:center">累加器寄存器 $S$</th>
+<th style="text-align:center">每 FMA 的 SMEM 读取 $R$</th>
+<th style="text-align:center">SMEM 算术强度（FLOP/B）</th>
+<th style="text-align:center">相比 Kernel 3 的 SMEM 减负倍数</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td style="text-align:center">$1 \times 1$</td>
+<td style="text-align:left">Kernel 3（上图上）</td>
+<td style="text-align:center">1</td>
+<td style="text-align:center"><code>2.000</code></td>
+<td style="text-align:center"><code>0.250</code></td>
+<td style="text-align:center"><code>1.00×</code>（基线）</td>
+</tr>
+<tr>
+<td style="text-align:center">$4 \times 1$</td>
+<td style="text-align:left">1D 列块（<code>1d_warp_tiling</code>）</td>
+<td style="text-align:center">4</td>
+<td style="text-align:center"><code>1.250</code></td>
+<td style="text-align:center"><code>0.400</code></td>
+<td style="text-align:center"><code>1.60×</code></td>
+</tr>
+<tr>
+<td style="text-align:center">$2 \times 2$</td>
+<td style="text-align:left">2D 方块（<code>raising_arith_inten</code>）</td>
+<td style="text-align:center">4</td>
+<td style="text-align:center"><code>1.000</code></td>
+<td style="text-align:center"><code>0.500</code></td>
+<td style="text-align:center"><code>2.00×</code></td>
+</tr>
+<tr>
+<td style="text-align:center"><strong>$8 \times 1$</strong></td>
+<td style="text-align:left"><strong>Kernel 4（本章）</strong></td>
+<td style="text-align:center"><strong>8</strong></td>
+<td style="text-align:center"><strong><code>1.125</code></strong></td>
+<td style="text-align:center"><strong><code>0.444</code></strong></td>
+<td style="text-align:center"><strong><code>1.78×</code></strong></td>
+</tr>
+<tr>
+<td style="text-align:center">$64 \times 1$</td>
+<td style="text-align:left">极端 1D（反例）</td>
+<td style="text-align:center">64</td>
+<td style="text-align:center"><code>1.016</code></td>
+<td style="text-align:center"><code>0.492</code></td>
+<td style="text-align:center"><code>1.97×</code>（几乎触顶！）</td>
+</tr>
+<tr>
+<td style="text-align:center"><strong>$8 \times 8$</strong></td>
+<td style="text-align:left"><strong>Kernel 5（下一章预告）</strong></td>
+<td style="text-align:center"><strong>64</strong></td>
+<td style="text-align:center"><strong><code>0.250</code></strong></td>
+<td style="text-align:center"><strong><code>2.000</code></strong></td>
+<td style="text-align:center"><strong><code>8.00×</code>（彻底击穿瓶颈！）</strong></td>
+</tr>
+</tbody>
+</table></div>
+<details class="problem-details"><summary>自测推导：核对两张示例图（7×7 矩阵）中 15、9.75、8 次加载的精确算法</summary><div class="details-body"><p>设矩阵尺寸为 $M = N = K = 7$（考虑完整 SGEMM $C = \alpha AB + \beta C$，每个输出元素还需对 $C$ 做 <strong>1 次读取 + 1 次写回</strong>）：</p>
+<ol>
+<li><strong>$1 \times 1$（算 1 个结果）</strong>：读 <code>A</code> 一行（$7$ 次）+ 读 <code>B</code> 一列（$7$ 次）+ 读 <code>C</code>（$1$ 次）= <strong>$15$ 次加载</strong>，加 <strong>$1$ 次写回</strong>。</li>
+<li><strong>$4 \times 1$（算 4 个列结果）</strong>：读 <code>A</code> 四行（$4 \times 7 = 28$ 次）+ 读 <code>B</code> 一列（$1 \times 7 = 7$ 次）+ 读 <code>C</code>（$4$ 次）= $39$ 次加载，均摊到 $4$ 个结果为 $39 / 4 = \mathbf{9.75}$ 次加载，加 <strong>$1$ 次写回</strong>。</li>
+<li><strong>$2 \times 2$（算 4 个方块结果）</strong>：读 <code>A</code> 两行（$2 \times 7 = 14$ 次）+ 读 <code>B</code> 两列（$2 \times 7 = 14$ 次）+ 读 <code>C</code>（$4$ 次）= $32$ 次加载，均摊到 $4$ 个结果为 $32 / 4 = \mathbf{8.0}$ 次加载，加 <strong>$1$ 次写回</strong>。</li>
+</ol>
+</div></details>
+<div class="callout takeaway"><p><strong>承上启下</strong>：Kernel 4 用 <code>8</code> 个寄存器将性能从 <code>2.98</code> TFLOP/s 推到 <code>8.47</code> TFLOP/s，但也暴露了 1D Blocktiling 的数学硬天花板（<code>LDS/FFMA &gt; 1.0</code>）。在下一章 <strong>Kernel 5（2D Blocktiling）</strong> 中，我们将把单线程输出扩展为 $8 \times 8 = 64$ 个元素的正方形矩阵块，用外积计算把 <code>LDS/FFMA</code> 一举压低到 <code>0.25</code>（SMEM 带宽压力再降 <strong>4.5 倍</strong>），直接冲上 <code>15.97 TFLOP/s</code>（cuBLAS 的 <code>68.7%</code>）。</p>
+</div>
+</article>
+      
+      <nav class="chapter-pager" aria-label="章节导航">
+        <a class="pager-card prev" href="../k3-smem-blocking/"><span class="pager-dir">← 上一章 (Part 3)</span><span class="pager-title">K3：共享内存分块缓存</span></a>
+        <a class="pager-card next" href="../k5-2d-blocktiling/"><span class="pager-dir">下一章 (Part 5) →</span><span class="pager-title">K5：2D Blocktiling</span></a>
+      </nav>
+    </main>
+    <aside class="toc-sidebar" aria-label="本页目录"><div class="toc-title">本页目录</div><ul class="toc-list"><li class="toc-h2"><a href="#1-硬件瓶颈回溯为什么启用了-smem-的-kernel-3-仍被锁死在-128">1. 硬件瓶颈回溯：为什么启用了 SMEM 的 Kernel 3 仍被锁死在 12.8%？</a></li><li class="toc-h2"><a href="#2-1d-blocktiling-架构与三重坐标映射剖析">2. 1D Blocktiling 架构与三重坐标映射剖析</a></li><li class="toc-h3"><a href="#隐藏的-30-性能彩蛋grid-坐标与-l2-缓存空间局部性">隐藏的 30% 性能彩蛋：Grid 坐标与 L2 缓存空间局部性</a></li><li class="toc-h2"><a href="#3-完整数学推导访存比算术强度与-ga102-占用率">3. 完整数学推导：访存比、算术强度与 GA102 占用率</a></li><li class="toc-h3"><a href="#31-逐结果访存量与两级算术强度kernel-3-vs-kernel-4">3.1 逐结果访存量与两级算术强度（Kernel 3 vs Kernel 4）</a></li><li class="toc-h3"><a href="#32-rtx-a6000ga102-sm86sm-占用率occupancy精确核算">3.2 RTX A6000（GA102, sm_86）SM 占用率（Occupancy）精确核算</a></li><li class="toc-h2"><a href="#4-nsight-compute-profiler-停顿剖析">4. Nsight Compute Profiler 停顿剖析</a></li><li class="toc-h2"><a href="#5-编译器优化透视循环展开冗余消除与-sass-向量化真相">5. 编译器优化透视：循环展开、冗余消除与 SASS 向量化真相</a></li><li class="toc-h3"><a href="#51-ptx-级静态完全展开-公共子表达式消除cse">5.1 PTX 级：静态完全展开 + 公共子表达式消除（CSE）</a></li><li class="toc-h3"><a href="#52-sass-级精确核对字节偏移与-lds128-向量化方向">5.2 SASS 级：精确核对字节偏移与 LDS.128 向量化方向</a></li><li class="toc-h2"><a href="#6-走向-2d-blocktiling为什么正方形线程块严格优于-1d-列块">6. 走向 2D Blocktiling：为什么正方形线程块严格优于 1D 列块？</a></li><li class="toc-h3"><a href="#均值不等式am-gm最优形状证明">均值不等式（AM-GM）最优形状证明</a></li></ul></aside>
+  </div>
+  <div class="lightbox" id="imgLightbox" hidden><img id="lightboxImg" src="" alt="" /></div>
+  <script src="../../assets/app.js"></script>
+  <script src="../../assets/widgets.js"></script>
+</body>
+</html>

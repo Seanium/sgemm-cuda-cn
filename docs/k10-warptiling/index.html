@@ -1,0 +1,546 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Kernel 10：Warptiling（Block → Warp → Thread）逼近 cuBLAS · 完整译文版 · SGEMM_CUDA</title>
+  <meta name="description" content="21,779 GFLOP/s（93.7% cuBLAS）：Warp Scheduler 映射、局部性层级与小矩阵 Split-K" />
+  <link rel="stylesheet" href="../assets/styles.css" />
+  <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/highlight.js@11.10.0/styles/github-dark.min.css" />
+  <script>
+    window.MathJax = {
+      tex: { inlineMath: [['$', '$'], ['\\(', '\\)']], displayMath: [['$$', '$$'], ['\\[', '\\]']], processEscapes: true, tags: 'ams' },
+      options: { skipHtmlTags: ['script', 'noscript', 'style', 'textarea', 'pre', 'code'] }
+    };
+  </script>
+  <script id="MathJax-script" async src="https://cdn.jsdelivr.net/npm/mathjax@3/es5/tex-mml-chtml.js"></script>
+</head>
+<body>
+  <div class="progress-bar" id="readProgress"></div>
+  <header class="site-header">
+    <div class="header-left">
+      <button type="button" class="menu-btn" id="menuToggle" aria-label="打开章节目录">☰</button>
+      <a class="brand" href="../index.html">SGEMM_CUDA<span>完整译文版</span></a>
+    </div>
+    <div class="header-right">
+      <nav class="version-switch" aria-label="切换阅读版本">
+        <a href="../guide/k10-warptiling/" class="">交互精学版</a>
+        <a href="./" class="active">完整译文版</a>
+      </nav>
+      <a class="icon-btn" href="https://siboehm.com/articles/22/CUDA-MMM" target="_blank" rel="noopener">原著 Worklog ↗</a>
+      <a class="icon-btn" href="https://github.com/Seanium/sgemm-cuda-cn" target="_blank" rel="noopener" aria-label="GitHub 仓库" title="查看 GitHub 仓库">
+        <svg viewBox="0 0 16 16" width="16" height="16" fill="currentColor" aria-hidden="true"><path d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27.68 0 1.36.09 2 .27 1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.013 8.013 0 0016 8c0-4.42-3.58-8-8-8z"/></svg>
+      </a>
+      <button type="button" class="icon-btn" id="themeToggle">☾ 深色</button>
+    </div>
+  </header>
+  <div class="sidebar-backdrop" id="sidebarBackdrop" hidden></div>
+  <div class="page-shell">
+    <aside class="sidebar" id="sidebarNav" aria-label="全书章节导航"><div class="sidebar-group-title">基线与内存优化</div>
+<a class="nav-link" href="../index.html"><span class="nav-part">P0</span><span>总览与基准测试全景</span></a>
+<a class="nav-link" href="../k1-naive/"><span class="nav-part">P1</span><span>K1：朴素实现与理论下界</span></a>
+<a class="nav-link" href="../k2-coalescing/"><span class="nav-part">P2</span><span>K2：Global Memory 合并</span></a>
+<a class="nav-link" href="../k3-smem-blocking/"><span class="nav-part">P3</span><span>K3：共享内存分块缓存</span></a>
+<div class="sidebar-group-title">分块与向量化</div>
+<a class="nav-link" href="../k4-1d-blocktiling/"><span class="nav-part">P4</span><span>K4：1D Blocktiling</span></a>
+<a class="nav-link" href="../k5-2d-blocktiling/"><span class="nav-part">P5</span><span>K5：2D Blocktiling</span></a>
+<a class="nav-link" href="../k6-vectorize/"><span class="nav-part">P6</span><span>K6：float4 向量化与转置</span></a>
+<div class="sidebar-group-title">进阶调优与前沿</div>
+<a class="nav-link" href="../k7-k8-bank-conflicts/"><span class="nav-part">P7</span><span>K7–K8：Bank Conflict 实测</span></a>
+<a class="nav-link" href="../k9-autotuning/"><span class="nav-part">P8</span><span>K9：模板化自动调优</span></a>
+<a class="nav-link active" href="../k10-warptiling/"><span class="nav-part">P9</span><span>K10：Warptiling 三级分块</span></a>
+<a class="nav-link" href="../k11-k12-double-buffering/"><span class="nav-part">P10</span><span>K11–K12：双缓冲与前沿延伸</span></a></aside>
+    <main class="article-wrap">
+      <header class="chapter-header">
+        <div class="chapter-kicker">Part 9 · 完整译文版</div>
+        <h1 class="chapter-title">Kernel 10：Warptiling（Block → Warp → Thread）逼近 cuBLAS</h1>
+        <p class="chapter-subtitle">21,779 GFLOP/s（93.7% cuBLAS）：Warp Scheduler 映射、局部性层级与小矩阵 Split-K</p>
+        <div class="chapter-meta">
+          <span>原著：<a href="https://github.com/siboehm/SGEMM_CUDA" target="_blank" rel="noopener">siboehm/SGEMM_CUDA ↗</a></span>
+          <span>·</span>
+          <a href="../guide/k10-warptiling/">切换至交互精学版 →</a>
+        </div>
+      </header>
+      <article class="prose"><p>本节完整精译 Simon Boehm 原文中的 <strong>Kernel 10: Warptiling</strong> 章节，并附上上游仓库 <code>src/kernels/10_kernel_warptiling.cuh</code> 与 <code>scripts/kernel_10_autotuner.sh</code> 的完整源码及逐段工程注释。通过引入介于 Blocktiling 与 Threadtiling 之间的 <strong>Warp 级分块（Warptiling）</strong>，并在自动调优后配合 <code>float4</code> 向量化访存，我们在 RTX A6000（4096×4096）上将 SGEMM 性能从 Kernel 9 的 <code>19,721.0 GFLOP/s</code>（84.8% cuBLAS）推升至 <strong><code>21,779.3 GFLOP/s</code>（21.78 TFLOP/s，达到 cuBLAS 的 93.7%）</strong>。</p>
+<h2 id="三级分块结构与-warp-抽象">三级分块结构与 Warp 抽象</h2>
+<p>目前，我们的循环结构如下所示：</p>
+<figure class="book-figure"><img src="../assets/images/Loop_structure.png" alt="引入 Warptiling 之前的 Blocktiling 与 Threadtiling 两级循环结构示意图" loading="lazy" /><figcaption>引入 Warptiling 之前的 Blocktiling 与 Threadtiling 两级循环结构示意图</figcaption></figure>
+<p>现在我们将在 Blocktiling 循环与 Threadtiling 循环之间再加入一层分块层次：<strong>Warptiling（Warp 级分块）</strong>。初看之下，Warptiling 可能会让人有些困惑，因为与线程块（Block）和线程（Thread）不同，Warp 并不会显式出现在 CUDA 代码的任何语法中。Warp 是一种硬件层面的执行特征，在标量化的 CUDA 软件编程模型里没有直接对应的显式对象。我们可以通过 <code>warpId = threadIdx.x % warpSize</code> 来计算给定线程的 Warp 编号<button type="button" class="fn-ref" id="fnref-1" data-fn="1">[1]</button><span class="fn-inline" id="fn-inline-1" hidden><strong>[注 1]</strong> 【译者工程注】此处为 Simon 原文中的一处笔误：在随后的完整内核源码 <code>10_kernel_warptiling.cuh</code> 第 234 行中，实际正确的写法是整数除法 <code>const uint warpIdx = threadIdx.x / WARPSIZE;</code>（决定线程属于哪一个 Warp），而取模运算 <code>threadIdx.x % WARPSIZE</code> 计算的是该线程在 Warp 内部的 Lane 索引（<code>threadIdxInWarp</code>，范围 <code>[0, 31]</code>）。</span>，其中 <code>warpSize</code> 是一个 CUDA 内置变量，在我用过的所有 CUDA GPU 上它的值都等于 32。</p>
+<p>Warp 之所以对性能至关重要，主要原因包括（但不限于）：</p>
+<ul>
+<li><strong>Warp 是映射到 SM 内部 Warp Scheduler（Warp 调度器）的基本调度单元。</strong><button type="button" class="fn-ref" id="fnref-2" data-fn="2">[2]</button><span class="fn-inline" id="fn-inline-2" hidden><strong>[注 2]</strong> 在我的 RTX A6000 上，每个 SM 中有 4 个 Warp 调度器（Warp Scheduler），下面这张图展示了我对这一硬件结构的理解。</span></li>
+</ul>
+<figure class="book-figure"><img src="../assets/images/WarpSchedulers.png" alt="SM 内部 4 个 Warp 调度器（Warp Schedulers）与多个常驻 Warp 并发调度的结构示意图" loading="lazy" /><figcaption>SM 内部 4 个 Warp 调度器（Warp Schedulers）与多个常驻 Warp 并发调度的结构示意图</figcaption></figure>
+<ul>
+<li><strong>共享内存（Shared Memory）的 Bank Conflict 只发生在同一个 Warp 内的线程之间</strong>（关于 Bank Conflict 的细节我会在后续文章中专门展开）。</li>
+<li><strong>较新的 GPU 架构中存在寄存器缓存（Register Cache）</strong>，更紧凑的 Threadtiling 能够为我们带来更好的寄存器缓存局部性（Register Cache Locality）。</li>
+</ul>
+<p>Warptiling 的优雅之处在于，它使硬件上的<strong>全部三个并行层次</strong>都在代码中显式呈现了出来：</p>
+<ul>
+<li><strong>Blocktiling（块级分块）</strong>：不同的线程块（Block）可以在不同的 SM 上并行执行。</li>
+<li><strong>Warptiling（Warp 级分块）</strong>：不同的 Warp 可以在不同的 Warp 调度器上真正并行执行，也可以在同一个 Warp 调度器上并发交错执行（以隐藏指令延迟）。</li>
+<li><strong>Threadtiling（线程级分块）</strong>：（非常有限数量的）指令可以在同一个 CUDA Core 上并行执行（即指令级并行，Instruction-Level Parallelism，简称 <strong>ILP</strong>）。</li>
+</ul>
+<h2 id="warptiling-核心循环代码与几何结构">Warptiling 核心循环代码与几何结构</h2>
+<p>Warptiling 在 CUDA 代码中的核心计算循环如下所示<button type="button" class="fn-ref" id="fnref-3" data-fn="3">[3]</button><span class="fn-inline" id="fn-inline-3" hidden><strong>[注 3]</strong> 完整汇编对比可查看原文附带的 <a href="https://godbolt.org/#z:OYLghAFBqd5TKALEBjA9gEwKYFFMCWALugE4A0BIEAZgQDbYB2AhgLbYgDkAjF%2BTXRMiAZVQtGIHgBYBQogFUAztgAKAD24AGfgCsp5eiyahUAV0wtyKxqiIEh1ZpgDC6embZMQAVnLOAGQImbAA5TwAjbFIpACZyAAd0JWIHJjcPL19E5NShIJDwtiiYnnibbDs0kSIWUiIMz28/CqqhGrqiArDI6LjrWvrGrJbBruCe4r6ygEprdDNSVE4uAFJYgGZg1A8cAGpVjZcJYDJiJDZD3FWtAEF1raYdi2wDo/ElFXqrm/vN7d2r0OLlQSiIhHQPzuDwBLzeILBmHoBAiUL%2Bj2e%2B2B5giRiUAH0AG6xAB0SDRMKegPh5ks%2BNIZmEBA4ZIp0M2ODoIT2LlwAEkAviACJ8gBqEAAsuQ9qEZnsoJK5esAELy2UAWh4coA9GqZjNfhgmGC9sEiHsAOq3ABKqhEfIAWrg3kK9htYodVdrdQB3OoJEQEABerwISj2THQ5qNYOw6gSpF%2Bv21ACpfnsU3sAAJEBJ1dh7ZUSvYAFSQryISFI2BYmFx6FQAGs9ikQ3tBKQ9sXCBxjWk9iIJbhi%2BJUEhgsASenMzm86QC8rQqXy3tK9Xa/Wmy3g68OzK9j3mCkhAOhyOWGOJ1O7hns7n82xCwBpZcVqs1uv0BvN1u7sh7F9Dz7E9B2HPZR3HExr1uW9ZwfS1i27Zk9nQGhwPkYIzAWcN7EYdC2ASMwiGwTA9giABPPYazHPY/VIBJpzvOcCwtJclx7FC0KNewmCwswcIYV4MAIoiSLIyjqKQWj/UYuD50fC0JT5EtcGtV8I16TtUJbMwIjohJVwYCcW2IhJw2CLsD2ZI80mg2D73ky1QmU1T1N4qYtLQpRdP0wzkRMEzsDM00mH3IDjyYOyZwcgsS2LMtXgSaJ1TXD8/NeX923/JDewiqKmPgkslwSvYktIFL31rdLtzbPd2Os4DIunbUkzuGNzTMM0ZQUCV8RLAAJa1cFuIURBdPYygADk9VrbnxfFgC/CIJHmvZCXQAhSPmoxGTHfEIgWJhMAJfEIFCHq%2BsG4bRoNG89nupRgGwNg2Atf1cInCAuqlELzVCaUuqfaUaC/FhzQkBIkCsdtQfNFNbmB2GM2Vch03u9GMcxzGQfQMGyOwWpEdxuGXCVAB2ZU0favZOuEQsl0OV0ppmu7qdp80i3GgA2aQWZg9DjQ6rrlRfRm9mmjZKdZoQTXZpzud5yWqZloW6cU8b3T5%2B62a61iXLUsWPSV6XBZprqivGxWpf5nW6biy2%2BeV025dQa10B9cbN0bPlMHUElyK1gXZa61AMk9r8mx9v31Edu7vT2VQjGWXtzW0ytXl8iz09XSrP2/dKneDun9Kj8bUtrKOSXUPZdStW17SdT0a91bPfMrMMc/XUiO%2BCQvVfNfSw7FkvfYOWIfHlRca6cg1jZtlWzeL/03Y94f/VL3UICn2vZVj/n48ytOV187yIlw7A%2B7jBNF/NRT9fGiB1czVidXlOu7UdZ1M3t7%2Bl2f5yVLWlntbbWKsr6djlhaEQChOZi3VrXJSgCm7xx5tqI2QpNYm1jPGCButoFTzgUuHe%2BtkG6ndGgxmPAuazXuvHROF5nrMFTmhbO5du6hVbv6HSZ9BJ9xvp3D8Uc%2BRMDevRMuudK7V3WBPd%2BDdriSyxujeOqwfDKi0NKDYPAVFCj4XLNhGRhGiIMmLNhQiRFcOkW/fBRDSy7wUfHAg0iIBUO1NIW689nZdTYSvQxFiNiulMb7XxYjN5QJgTYoqwDm6mlcTQ6JEgI5gwynmZYWVOzZ3MKQasdMvbnxCqeYcaN5pKChtWTAq0cZ41uEoFRypOaZhFtowOxTSkkQqUjZUNTVEi1vIuJpc80bxwlOgQkrxcmCVXOgfGwBghMGMtpW4YAuDhlIO7PYxhSLKiWeGDAmQmBoxgiqMWrs1kNOLJmJ8gdVRHP8eBMODTQiByGSM14Lh8QJCIOkqZ%2BltkoSIoRc0580YuDHpTW5EATkezOaC6S9EV63kUnKTMDNYiqlDu4XpKLVSDwxf/PetDdTiHoOYIwPFgA51DEdAgywcJQ0BeOWlXdaIMHoHsUG7CSAFIlIM302Aln0FZeyiasRJoRGINPd0YrzRi2kFRRgKdwxlQEVVPGklAoMSwf3EKIRSAr0ObcwJ0dp5bxfLqNxgdbbmlmdEDI%2BqAkSN9lXMeE8TXT3NXPUBgtwH8NWT6GopBNrYDtWqC6A0hojTGpmNx09GkeqDlq61ur3bXINQ6o1m9t57HdSA%2BN/DE0ZBTfarukjnWTxsdmy%2BOCfXu39YGwt3VephuumNDN5bgFxPjgkhsSTlWYHVIk1lEE/ydmrN5egRBzKhWrDM2MpA6CMDRpU%2BlXdrTYDHRO2pd9AG3h/k5e%2Bv9tHjVWBTLQJItDHp0XG%2BOPohIXhXGaKZ06wzEVIOGE8nD6J5MYKM%2Bgi6kbTu5aordrlv6AddGLY9aiz0XsDkuvY07HlAYASB2xh6IMnug2TS91seV/JfeqNgyRzRfnQAZF5nYvbpRqXdPcEA5YRG9qPMW56FEMdLsCACTc2NMdRWLEW5Mc33Vo3LVCNAVDStuSx1UonxMwt9bWnA%2BqXB8e5QomTBNQVi3k58wNtwBNowxku2VRACLjWrGaaICYCb4g%2BEQYERmMxXAgAZxR6wub3FUV9JgOq9UwvU0QJFAEYX5vcDBKN2iDSqPPT4bDLmCWrnnMaJIKg9gwR9OOPCYIzgBWIHF1LXTlReZ1ba28sqVR7C0IF2BqLtXRF8%2BV/zaGDUESroHDG1TalFZtaF0rMKtS9OLOVxN9WauNZi2XFrAc43tYK110gJWo0wtiFVwbNXhvu0OaNmgYmCZNYCS1oMbX0Ydc8yF%2BgYWs0wo2Ct4L3m6sbb89t8Te3VwtZ9EdmD0I7pCf/HRrq/nxpSc4jt6VNXtMBpwCm5TtzY3Saexpm5rpwd1v0999G5nhCWerEQGzLAwT2dhrKtMGxcDObR1jNznTOvrZ9NcrbIOqtYtq/N9wqpwsxci2ovbeWMYY5fVZnHtmCfEyJ05nnrnYhc0pqdu7SbaePYZ7eJnZ22dZoi7U6LsW0eff5vdYp5EnhsKUBAdtX3ddpPlHLTAUZ2OSabtbogtuQWw806ih3UdUfm/i0kQipLXhPtneGPc6X3AZ3erw8nFu/vFxELpHxTG7cKL9XH92TuEIkIUUc1FyeIjx/UJ7xRUe5YEEB03EvHG4pNyz8qAgBfC/wewMAQDyoc9553at1UjjxuM3F1jE7hX3ejzOUqGr%2Bl4XPw77RWPufU9D8tPgjvvfC/eNT%2BYsRoHgv9ME5jHXFOsN5eE11HPBiE%2BuiB8f9wae9ZIMz7x7P0%2BT/54OBTcXh%2B6bl8T53%2BEqHb%2BU1RbX5/bfLGBDWpC/egUuX%2BTfbvfxJfDGKnTzQfauB5EfbFf0e5eWcrMAiA%2BfcJTTSPeve6fRS/NfAySAobLfcXXfHfffM3LGeOOMSoUSWFD5CZNgMGNgMwX9SPN/AeafNvZjJuVvWfKRI4dPG/OnP/FvPg4QuvLGHgqfXSR/UvJPB/S/BPEFa/VSKvO/KQxQtQp/SDJfeOIlElHtMqCqJlUdTgjdfA9GeQ0dKOQbT/BvJQRw7/SvX/FUBw32CUWQ%2BvewtdKOBmZw7w9QYIkFIqbQyQ0I2UQA2A9GbxNdaw2bIQn0bA%2B2crUI3w28R%2BZDNSX%2BFA%2BIggrGCALAufSJOTQI32RDcDXjGA2wgggDUA6QtI8oyfLIw9NMBo%2BvEA1RMopA2xSo1w6oig7o%2B6KgwvCY6gnRSPKYqYzbMFV0F3DGeOQjUZZ8dCPZHCR9AgYAJAOzNHCQvjF8ZFUhPYNY14HpX1cMa3H0fZNHfXQ3XOY3U3fmHXXDH0ANYiPDClFw5IxdX7OWVI23M/QQloq/RBLQzw%2B/FPVogwl/NHeQ/o5Q7FVQ8A9QvdcQ13XQiIR/Pw%2BLC4nkUqDaTHL5cCRYbJAeLhU%2BIFbgpGFMN5CzANR8MWEFcrUo8EufMJIsQLJnZE5%2BaxI7H7TsaPc0LIlElwtwivVTVUcUxHCafEuwwErqGIiU1UivR5BRdUuo10aNQw7o%2BOIVEFUZOwf8B9BvGdF9ajL3bGQnV7YxW5PnLHazIXI4BzYnUnIoseLmRk0k5kTrFfNIkg9vIYxw3kvAm04o5fXOAxYMsgsHKosI9XKLUYyMpRXUMqDsR8AAcWHGLDMASEsG%2BIsmnSX2pi6g/1dA5NhPSPaMTOyMzFyP3VsUKLGKjIUNxP0J3SZxiKFMxhMwSCdTFghihlvESPXQK3Lxq01xhSiFqDHJaxjmm0UQHP9nGhHJYDHNzlXQnNqSnNVC0W7xqznM3MzFXKmyAP7IO3XPoEhlPN7R3P%2BNUX3L2A9CPNVBPIXMHMO2XKxlXNXluQ3K3JXSSPHUnKuzQ2PIJnvP/L7JWN9C%2BLGQvEbCXydPomx1x3xzdLtI9LJzTIp0l19JfX9M80DOCVINLDrOGPUAbP3COTbPbKIPALjMGMyMTJqM5xnJMQIjgufxmJtLmJoLeKEovS4DmHoG4B8H4G8C4B0HIHQG4BcAUCFBgmUx0JbAWCWCBE2D4HICIG0DErmEbF8FPUmjJg2E0XMo2AAE5YgeAfANgyYuZDBuBpB%2BA2AQAyYyYSQeZJppARVpAtAfAyhYhNhyAZK5KFKuB%2BAlAQB1F9LZKxLyA4BYAUAFhcwiJKBqBhIEhBJSBQh2AVgJQAg%2BQ1JSNzQZAz0SQpL/BCASAIcDBBBhAxAJBOAZA5BhBlA1BNBEryB9AeByBPiWAEhuA%2BBxLJLpKDL5LuAAB5f5IiTiGUUUFwEFMoKqngeUNwAiPKseTRGYfgBKnQOYCAFAHKvKrKiFdAbaxgGIJgQkVAVAMoLQMwAanAQkalbAUUAgbAH0GapKCK/gedK06gCIKasVVgUgciUa/gcGuociGaiIXQSoBK3S4SFOGapgegKG3qnANgkwSQHGggasKoUZWK3qhg8wYiaGygTHCS3q5ECIecSGtwHAKanTDy3gJKkGFgYAJQL6n6v65gampq0QIlNq2QEWrqjQKa/qwwYwUwCwKwBm2KyAOYcqtIMm9UGajYPYdUIUUIIUXAZUBQbM3W9UJ6HVJJdUDAHARmOoMcRmHK0SfESaZym2i%2BGA1RJ24iF25ypQNgX2w9dUdUD5dQPHdUdWmWRmdUQkXWxER26vHgMmGK7AWwewRwCAZwYYbwAawICYIoEoAwZLPIdIdwJoIu3IdOpgboAu6YawVO5G6oMYbOgwVoKujoeoGuzSVu5usurIAasEToLujyKQOYJQTS5YUelyrgGqgG6argJala4Vda%2BUfAYgf8B4LUA6gy/UcgcsWsPoE3aety8gDy0KkkDYYKnwMmey6y6QMyry5yueqKmKgwQ6wy8gYynwU9WIayngHgIKry6y8yvysmaejYSa3ql%2BvSne5KxAE6kAN6j6i6s6m6gqjgbgUIZa1a0kU9XSpByergEQW4EQMaCAf232/a2q9ehqgakWlqyQdqyWlQaW3q2WtutIJwI6Fu3Oo6Yewuga4uqunhnIFIKu/huujh9oXuvZVuhutoJgDu8YQobugemR8utRoe/O1RuYT5bAbATaOK8ameyByK7gIUbAd61Jfmm9TsLBpetavB1euqjenS6ULa3Km63aremBxK3e4y6QaykkMmLQSaSaO%2B0KrQSXey2QOmk%2B5%2B7gV%2B%2BKne4x2IUx/gaB9%2B3e0ZV9Th6QIAA%3D">Godbolt 链接</a>。</span>：</p>
+<pre><code class="hljs language-cpp"><span class="hljs-comment">// dotIdx 遍历共享内存（SMEM）中缓存的 BK 维度切片</span>
+<span class="hljs-keyword">for</span> (uint dotIdx = <span class="hljs-number">0</span>; dotIdx &lt; BK; ++dotIdx) {
+  <span class="hljs-comment">// 将当前线程负责的 warptile 切片填充到寄存器中</span>
+  <span class="hljs-keyword">for</span> (uint wSubRowIdx = <span class="hljs-number">0</span>; wSubRowIdx &lt; WMITER; ++wSubRowIdx) {
+    <span class="hljs-keyword">for</span> (uint i = <span class="hljs-number">0</span>; i &lt; TM; ++i) {
+      regM[wSubRowIdx * TM + i] =
+          As[(dotIdx * BM) + warpRow * WM + wSubRowIdx * WSUBM +
+             threadRowInWarp * TM + i];
+    }
+  }
+  <span class="hljs-keyword">for</span> (uint wSubColIdx = <span class="hljs-number">0</span>; wSubColIdx &lt; WNITER; ++wSubColIdx) {
+    <span class="hljs-keyword">for</span> (uint i = <span class="hljs-number">0</span>; i &lt; TN; ++i) {
+      regN[wSubColIdx * TN + i] =
+          Bs[(dotIdx * BN) + warpCol * WN + wSubColIdx * WSUBN +
+             threadColInWarp * TN + i];
+    }
+  }
+
+  <span class="hljs-comment">// 执行 warptile 矩阵乘法。后续这种结构也能很好地映射到</span>
+  <span class="hljs-comment">// 运行在 Tensor Core 上的 Warp 级矩阵指令。</span>
+  <span class="hljs-keyword">for</span> (uint wSubRowIdx = <span class="hljs-number">0</span>; wSubRowIdx &lt; WMITER; ++wSubRowIdx) {
+    <span class="hljs-keyword">for</span> (uint wSubColIdx = <span class="hljs-number">0</span>; wSubColIdx &lt; WNITER; ++wSubColIdx) {
+      <span class="hljs-comment">// 利用寄存器缓存局部性计算单线程负责的结果子块</span>
+      <span class="hljs-keyword">for</span> (uint resIdxM = <span class="hljs-number">0</span>; resIdxM &lt; TM; ++resIdxM) {
+        <span class="hljs-keyword">for</span> (uint resIdxN = <span class="hljs-number">0</span>; resIdxN &lt; TN; ++resIdxN) {
+          threadResults[(wSubRowIdx * TM + resIdxM) * (WNITER * TN) +
+                        (wSubColIdx * TN) + resIdxN] +=
+              regM[wSubRowIdx * TM + resIdxM] *
+              regN[wSubColIdx * TN + resIdxN];
+        }
+      }
+    }
+  }
+}
+</code></pre>
+<p>我尽最大努力在下面画出了全部三个分块层次的可视化示意图，尽管整体结构已经变得相当复杂<button type="button" class="fn-ref" id="fnref-4" data-fn="4">[4]</button><span class="fn-inline" id="fn-inline-4" hidden><strong>[注 4]</strong> NVIDIA 官方的 <a href="https://github.com/NVIDIA/cutlass/blob/master/media/docs/efficient_gemm.md">CUTLASS 高效 GEMM 文档</a> 对 Warptiling 进行了更加深入的剖析，其中的层次可视化图示极具启发性。</span>。每个 Warp 将负责计算一个尺寸为 <code>(WSUBN * WNITER) x (WSUBM * WMITER)</code> 的输出块；而每个线程则负责计算 <code>WNITER * WMITER</code> 个尺寸为 <code>TM * TN</code> 的子块。</p>
+<figure class="book-figure"><img src="../assets/images/kernel_10_warp_tiling.png" alt="Kernel 10 Warptiling 三级分块（Block → Warp → Thread）完整几何映射与寄存器索引示意图" loading="lazy" /><figcaption>Kernel 10 Warptiling 三级分块（Block → Warp → Thread）完整几何映射与寄存器索引示意图</figcaption></figure>
+<h2 id="自动调优结果与多尺寸-cublas-性能对比">自动调优结果与多尺寸 cuBLAS 性能对比</h2>
+<p>在对参数进行自动调优（Autotuning）之后，性能从 19.7 TFLOP/s 提升到了 21.7 TFLOP/s（原文写为在 A100 上）<button type="button" class="fn-ref" id="fnref-5" data-fn="5">[5]</button><span class="fn-inline" id="fn-inline-5" hidden><strong>[注 5]</strong> 【译者数据核对】根据上游仓库 <code>README.md</code> 的实测基准表，19.72 TFLOP/s（<code>19,721.0 GFLOP/s</code>，cuBLAS 的 84.8%）提升至 21.78 TFLOP/s（<code>21,779.3 GFLOP/s</code>，cuBLAS 的 93.7%）是在 <strong>RTX A6000（GA102）</strong> 4096×4096 尺寸下的实测数据；而紧随其后的多尺寸对比折线图（FP32 峰值接近 19.5 TFLOP/s）则是在 <strong>NVIDIA A100（GA100）</strong> 上生成的。</span>。</p>
+<p>下面这张图表展示了我们的 Warptiling 内核与 cuBLAS 在矩阵尺寸递增时的性能对比<button type="button" class="fn-ref" id="fnref-6" data-fn="6">[6]</button><span class="fn-inline" id="fn-inline-6" hidden><strong>[注 6]</strong> 这张多尺寸对比图是在 NVIDIA A100 上生成的，因此纵轴的绝对 FLOP/s 数值与 RTX A6000 上的结果有所不同。</span>：</p>
+<figure class="book-figure"><img src="../assets/images/cublas_vs_kernel_10_sizes.png" alt="Kernel 10 Warptiling 与 cuBLAS 在不同方阵尺寸下的 GFLOP/s 性能对比折线图（A100 实测）" loading="lazy" /><figcaption>Kernel 10 Warptiling 与 cuBLAS 在不同方阵尺寸下的 GFLOP/s 性能对比折线图（A100 实测）</figcaption></figure>
+<p>在 2048 和 4096 维度下，我们实测的 FLOP/s 吞吐量仅比 cuBLAS 慢了几个百分点。然而，在更小的矩阵尺寸下，相比 NVIDIA 官方库我们的表现却相当糟糕！</p>
+<p>造成这一现象的原因在于：cuBLAS 内部并非只有单一一份 SGEMM 实现，而是包含了<strong>数百个特化内核</strong><button type="button" class="fn-ref" id="fnref-7" data-fn="7">[7]</button><span class="fn-inline" id="fn-inline-7" hidden><strong>[注 7]</strong> 这大概也解释了为什么编译好的 cuBLAS 动态库体积高达 500 MB。要打印其中的所有内核名称，可以运行：<code>cuobjdump --list-text &lt;cublas location&gt;</code>。</span>。在运行时，cuBLAS 会根据输入矩阵的维度动态挑选最合适的内核来执行<button type="button" class="fn-ref" id="fnref-8" data-fn="8">[8]</button><span class="fn-inline" id="fn-inline-8" hidden><strong>[注 8]</strong> 我针对 4096 以内的所有方阵维度都发起过矩阵乘法测试，一共观察到了 16 个不同的 SGEMM 内核。这里有一份<a href="https://gist.github.com/Chillee/f86675147366a7a0c6e244eaa78660f7#file-4-matmul-bench-py-L11">追踪 cuBLAS 实际启动内核的脚本</a>（感谢 <a href="https://horace.io/">Horace He</a> 分享）。</span>。我对 cuBLAS 的调用进行了轨迹追踪，以下是它在各个矩阵尺寸下实际调用的内核与耗时<button type="button" class="fn-ref" id="fnref-9" data-fn="9">[9]</button><span class="fn-inline" id="fn-inline-9" hidden><strong>[注 9]</strong> 此处的内核追踪数据是通过 <a href="https://developer.nvidia.com/nsight-systems">Nsight Systems</a> 命令行工具采集的。</span>：</p>
+<div class="table-wrap"><table>
+<thead>
+<tr>
+<th style="text-align:right">矩阵尺寸（Matrix size）</th>
+<th>cuBLAS 调度内核名称（Name）</th>
+<th style="text-align:right">执行耗时（Duration）</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td style="text-align:right">128</td>
+<td><code>ampere_sgemm_32x32_sliced1x4_nn</code></td>
+<td style="text-align:right">15.295 μs</td>
+</tr>
+<tr>
+<td style="text-align:right">256</td>
+<td><code>ampere_sgemm_64x32_sliced1x4_nn</code> <em>紧接</em> <code>splitKreduce_kernel</code></td>
+<td style="text-align:right">12.416 μs + 6.912 μs</td>
+</tr>
+<tr>
+<td style="text-align:right">512</td>
+<td><code>ampere_sgemm_32x32_sliced1x4_nn</code></td>
+<td style="text-align:right">41.728 μs</td>
+</tr>
+<tr>
+<td style="text-align:right">1024</td>
+<td><code>ampere_sgemm_128x64_nn</code></td>
+<td style="text-align:right">165.953 μs</td>
+</tr>
+<tr>
+<td style="text-align:right">2048</td>
+<td><code>ampere_sgemm_128x64_nn</code></td>
+<td style="text-align:right">1.247 ms</td>
+</tr>
+<tr>
+<td style="text-align:right">4096</td>
+<td><code>ampere_sgemm_128x64_nn</code></td>
+<td style="text-align:right">9.290 ms</td>
+</tr>
+</tbody>
+</table></div>
+<p>在维度 256 时，cuBLAS 实际上连续调用了两个内核：先执行一个矩阵乘法内核，紧接着执行一个归约（Reduction）内核。这里的 <strong>Split-K</strong> 技术指的是将 $K$ 维度切分到多个线程块（Threadblock）上并行计算。这意味着每个线程块只计算矩阵 $C$ 对应输出块的一部分累加和，随后 cuBLAS 再启动一个归约内核将各部分结果汇总为最终输出。这需要分配额外的显存工作空间，用于在归约之前暂存中间结果。我设想其执行方式如下图所示（但对此处的底层实现细节并不完全确定）：</p>
+<figure class="book-figure"><img src="../assets/images/split_k.png" alt="Split-K 策略示意图：沿 K 维度将矩阵乘法切分给多个线程块并行累加，再由归约内核汇总至最终输出矩阵 C" loading="lazy" /><figcaption>Split-K 策略示意图：沿 K 维度将矩阵乘法切分给多个线程块并行累加，再由归约内核汇总至最终输出矩阵 C</figcaption></figure>
+<p>因此，如果我们的目标是编写一个在所有矩阵形状和尺寸上都能保持高性能的通用数学库，我们就需要针对不同尺寸区间编写多种特化内核，并在运行时动态分发（Dispatch）到最匹配的实现。</p>
+<h2 id="负结果记录threadblock-swizzling-与循环重排">负结果记录：Threadblock Swizzling 与循环重排</h2>
+<p>在这里我也想汇报一项<strong>负结果（Negative Result）</strong>：针对这个内核，我原本还额外实现了一项被称为 <strong>Thread Swizzling（线程块坐标重排）</strong> 的优化。该技术假设 GPU 会按照 <code>blockIdx</code> 递增的顺序派发线程块，通过优化 <code>blockIdx</code> 到矩阵 $C$ 分块坐标的映射关系来提升 L2 Cache 局部性<button type="button" class="fn-ref" id="fnref-10" data-fn="10">[10]</button><span class="fn-inline" id="fn-inline-10" hidden><strong>[注 10]</strong> 请记住，L2 缓存是面向全局内存（Global Memory）的缓存，且整张 GPU 共享同一块 L2 缓存。</span>（更多原理与可视化可参考这篇 <a href="https://developer.nvidia.com/blog/optimizing-compute-shaders-for-l2-locality-using-thread-group-id-swizzling/">NVIDIA 官方博客</a>）。然而在实测中它并没有带来性能提升——推测是因为当前内核的 L2 命中率本身已经达到了相当高的 80%——因此我最终移除了这段 Swizzling 代码<button type="button" class="fn-ref" id="fnref-11" data-fn="11">[11]</button><span class="fn-inline" id="fn-inline-11" hidden><strong>[注 11]</strong> 如果对具体实现感兴趣，可以查看<a href="https://github.com/siboehm/SGEMM_CUDA/commit/9a4dd77232d416649c13401c2382cdf95ded3760">此次提交记录</a>。</span>。</p>
+<p>将沿 <code>BK</code> 维度的循环提到外层是非常合理的，因为它严格遵循了我们的核心准则——<strong>“加载一批数据，然后尽可能多地在这些数据上做计算”</strong>。更进一步地，这意味着 <code>BK</code> 循环内部发生的所有<em>计算</em>操作彼此都是相互独立的，从而可以被并行执行（例如充分利用指令级并行 ILP）。</p>
+<p>在此基础上，我们现在也可以开始提前预取（Prefetch）下一轮循环所需的数据，这项技术被称为<strong>双缓冲（Double Buffering）</strong>（将在下一章深入展开）。</p>
+<hr>
+<h2 id="完整源码参考srckernels10kernelwarptilingcuh">完整源码参考：<code>src/kernels/10_kernel_warptiling.cuh</code></h2>
+<p>以下为上游仓库 <code>siboehm/SGEMM_CUDA</code> 中 Kernel 10 的完整代码：</p>
+<pre><code class="hljs language-cpp"><span class="hljs-meta">#<span class="hljs-keyword">pragma</span> once</span>
+
+<span class="hljs-meta">#<span class="hljs-keyword">include</span> <span class="hljs-string">&lt;algorithm&gt;</span></span>
+<span class="hljs-meta">#<span class="hljs-keyword">include</span> <span class="hljs-string">&lt;cassert&gt;</span></span>
+<span class="hljs-meta">#<span class="hljs-keyword">include</span> <span class="hljs-string">&lt;cstdio&gt;</span></span>
+<span class="hljs-meta">#<span class="hljs-keyword">include</span> <span class="hljs-string">&lt;cstdlib&gt;</span></span>
+<span class="hljs-meta">#<span class="hljs-keyword">include</span> <span class="hljs-string">&lt;cublas_v2.h&gt;</span></span>
+<span class="hljs-meta">#<span class="hljs-keyword">include</span> <span class="hljs-string">&lt;cuda_runtime.h&gt;</span></span>
+
+<span class="hljs-meta">#<span class="hljs-keyword">define</span> CEIL_DIV(M, N) (((M) + (N)-1) / (N))</span>
+<span class="hljs-type">const</span> <span class="hljs-type">int</span> WARPSIZE = <span class="hljs-number">32</span>; <span class="hljs-comment">// warpSize is not constexpr</span>
+
+<span class="hljs-keyword">namespace</span> wt {
+<span class="hljs-keyword">template</span> &lt;<span class="hljs-type">const</span> <span class="hljs-type">int</span> BM, <span class="hljs-type">const</span> <span class="hljs-type">int</span> BN, <span class="hljs-type">const</span> <span class="hljs-type">int</span> BK, <span class="hljs-type">const</span> <span class="hljs-type">int</span> rowStrideA,
+          <span class="hljs-type">const</span> <span class="hljs-type">int</span> rowStrideB&gt;
+<span class="hljs-function">__device__ <span class="hljs-type">void</span> <span class="hljs-title">loadFromGmem</span><span class="hljs-params">(<span class="hljs-type">int</span> N, <span class="hljs-type">int</span> K, <span class="hljs-type">const</span> <span class="hljs-type">float</span> *A, <span class="hljs-type">const</span> <span class="hljs-type">float</span> *B,
+                             <span class="hljs-type">float</span> *As, <span class="hljs-type">float</span> *Bs, <span class="hljs-type">int</span> innerRowA, <span class="hljs-type">int</span> innerColA,
+                             <span class="hljs-type">int</span> innerRowB, <span class="hljs-type">int</span> innerColB)</span> </span>{
+  <span class="hljs-keyword">for</span> (uint offset = <span class="hljs-number">0</span>; offset + rowStrideA &lt;= BM; offset += rowStrideA) {
+    <span class="hljs-type">const</span> float4 tmp = <span class="hljs-keyword">reinterpret_cast</span>&lt;<span class="hljs-type">const</span> float4 *&gt;(
+        &amp;A[(innerRowA + offset) * K + innerColA * <span class="hljs-number">4</span>])[<span class="hljs-number">0</span>];
+    <span class="hljs-comment">// float4 tmp;</span>
+    <span class="hljs-comment">// asm(&quot;ld.global.nc.v4.f32 {%0, %1, %2, %3}, [%4];&quot;</span>
+    <span class="hljs-comment">//     : &quot;=f&quot;(tmp.x), &quot;=f&quot;(tmp.y), &quot;=f&quot;(tmp.z), &quot;=f&quot;(tmp.w)</span>
+    <span class="hljs-comment">//     : &quot;l&quot;(&amp;A[(innerRowA + offset) * K + innerColA * 4]));</span>
+    As[(innerColA * <span class="hljs-number">4</span> + <span class="hljs-number">0</span>) * BM + innerRowA + offset] = tmp.x;
+    As[(innerColA * <span class="hljs-number">4</span> + <span class="hljs-number">1</span>) * BM + innerRowA + offset] = tmp.y;
+    As[(innerColA * <span class="hljs-number">4</span> + <span class="hljs-number">2</span>) * BM + innerRowA + offset] = tmp.z;
+    As[(innerColA * <span class="hljs-number">4</span> + <span class="hljs-number">3</span>) * BM + innerRowA + offset] = tmp.w;
+  }
+
+  <span class="hljs-keyword">for</span> (uint offset = <span class="hljs-number">0</span>; offset + rowStrideB &lt;= BK; offset += rowStrideB) {
+    <span class="hljs-keyword">reinterpret_cast</span>&lt;float4 *&gt;(
+        &amp;Bs[(innerRowB + offset) * BN + innerColB * <span class="hljs-number">4</span>])[<span class="hljs-number">0</span>] =
+        <span class="hljs-keyword">reinterpret_cast</span>&lt;<span class="hljs-type">const</span> float4 *&gt;(
+            &amp;B[(innerRowB + offset) * N + innerColB * <span class="hljs-number">4</span>])[<span class="hljs-number">0</span>];
+    <span class="hljs-comment">// asm(&quot;ld.global.v4.f32 {%0, %1, %2, %3}, [%4];&quot;</span>
+    <span class="hljs-comment">//     : &quot;=f&quot;(Bs[(innerRowB + offset) * BN + innerColB * 4 + 0]),</span>
+    <span class="hljs-comment">//       &quot;=f&quot;(Bs[(innerRowB + offset) * BN + innerColB * 4 + 1]),</span>
+    <span class="hljs-comment">//       &quot;=f&quot;(Bs[(innerRowB + offset) * BN + innerColB * 4 + 2]),</span>
+    <span class="hljs-comment">//       &quot;=f&quot;(Bs[(innerRowB + offset) * BN + innerColB * 4 + 3])</span>
+    <span class="hljs-comment">//     : &quot;l&quot;(&amp;B[(innerRowB + offset) * N + innerColB * 4]));</span>
+  }
+}
+
+<span class="hljs-keyword">template</span> &lt;<span class="hljs-type">const</span> <span class="hljs-type">int</span> BM, <span class="hljs-type">const</span> <span class="hljs-type">int</span> BN, <span class="hljs-type">const</span> <span class="hljs-type">int</span> BK, <span class="hljs-type">const</span> <span class="hljs-type">int</span> WM, <span class="hljs-type">const</span> <span class="hljs-type">int</span> WN,
+          <span class="hljs-type">const</span> <span class="hljs-type">int</span> WMITER, <span class="hljs-type">const</span> <span class="hljs-type">int</span> WNITER, <span class="hljs-type">const</span> <span class="hljs-type">int</span> WSUBM, <span class="hljs-type">const</span> <span class="hljs-type">int</span> WSUBN,
+          <span class="hljs-type">const</span> <span class="hljs-type">int</span> TM, <span class="hljs-type">const</span> <span class="hljs-type">int</span> TN&gt;
+<span class="hljs-function">__device__ <span class="hljs-type">void</span>
+<span class="hljs-title">processFromSmem</span><span class="hljs-params">(<span class="hljs-type">float</span> *regM, <span class="hljs-type">float</span> *regN, <span class="hljs-type">float</span> *threadResults, <span class="hljs-type">const</span> <span class="hljs-type">float</span> *As,
+                <span class="hljs-type">const</span> <span class="hljs-type">float</span> *Bs, <span class="hljs-type">const</span> uint warpRow, <span class="hljs-type">const</span> uint warpCol,
+                <span class="hljs-type">const</span> uint threadRowInWarp, <span class="hljs-type">const</span> uint threadColInWarp)</span> </span>{
+  <span class="hljs-keyword">for</span> (uint dotIdx = <span class="hljs-number">0</span>; dotIdx &lt; BK; ++dotIdx) {
+    <span class="hljs-comment">// populate registers for whole warptile</span>
+    <span class="hljs-keyword">for</span> (uint wSubRowIdx = <span class="hljs-number">0</span>; wSubRowIdx &lt; WMITER; ++wSubRowIdx) {
+      <span class="hljs-keyword">for</span> (uint i = <span class="hljs-number">0</span>; i &lt; TM; ++i) {
+        regM[wSubRowIdx * TM + i] =
+            As[(dotIdx * BM) + warpRow * WM + wSubRowIdx * WSUBM +
+               threadRowInWarp * TM + i];
+      }
+    }
+    <span class="hljs-keyword">for</span> (uint wSubColIdx = <span class="hljs-number">0</span>; wSubColIdx &lt; WNITER; ++wSubColIdx) {
+      <span class="hljs-keyword">for</span> (uint i = <span class="hljs-number">0</span>; i &lt; TN; ++i) {
+        regN[wSubColIdx * TN + i] =
+            Bs[(dotIdx * BN) + warpCol * WN + wSubColIdx * WSUBN +
+               threadColInWarp * TN + i];
+      }
+    }
+
+    <span class="hljs-comment">// execute warptile matmul</span>
+    <span class="hljs-keyword">for</span> (uint wSubRowIdx = <span class="hljs-number">0</span>; wSubRowIdx &lt; WMITER; ++wSubRowIdx) {
+      <span class="hljs-keyword">for</span> (uint wSubColIdx = <span class="hljs-number">0</span>; wSubColIdx &lt; WNITER; ++wSubColIdx) {
+        <span class="hljs-comment">// calculate per-thread results</span>
+        <span class="hljs-keyword">for</span> (uint resIdxM = <span class="hljs-number">0</span>; resIdxM &lt; TM; ++resIdxM) {
+          <span class="hljs-keyword">for</span> (uint resIdxN = <span class="hljs-number">0</span>; resIdxN &lt; TN; ++resIdxN) {
+            threadResults[(wSubRowIdx * TM + resIdxM) * (WNITER * TN) +
+                          (wSubColIdx * TN) + resIdxN] +=
+                regM[wSubRowIdx * TM + resIdxM] *
+                regN[wSubColIdx * TN + resIdxN];
+          }
+        }
+      }
+    }
+  }
+}
+
+} <span class="hljs-comment">// namespace wt</span>
+
+<span class="hljs-comment">/*
+ * @tparam BM The threadblock size for M dimension SMEM caching.
+ * @tparam BN The threadblock size for N dimension SMEM caching.
+ * @tparam BK The threadblock size for K dimension SMEM caching.
+ * @tparam WM M dim of continuous tile computed by each warp
+ * @tparam WN N dim of continuous tile computed by each warp
+ * @tparam WMITER The number of subwarp tiling steps in M dimension.
+ * @tparam WNITER The number of subwarp tiling steps in N dimension.
+ * @tparam TM The per-thread tile size for M dimension.
+ * @tparam TN The per-thread tile size for N dimension.
+ */</span>
+<span class="hljs-keyword">template</span> &lt;<span class="hljs-type">const</span> <span class="hljs-type">int</span> BM, <span class="hljs-type">const</span> <span class="hljs-type">int</span> BN, <span class="hljs-type">const</span> <span class="hljs-type">int</span> BK, <span class="hljs-type">const</span> <span class="hljs-type">int</span> WM, <span class="hljs-type">const</span> <span class="hljs-type">int</span> WN,
+          <span class="hljs-type">const</span> <span class="hljs-type">int</span> WNITER, <span class="hljs-type">const</span> <span class="hljs-type">int</span> TM, <span class="hljs-type">const</span> <span class="hljs-type">int</span> TN, <span class="hljs-type">const</span> <span class="hljs-type">int</span> NUM_THREADS&gt;
+__global__ <span class="hljs-type">void</span> __launch_bounds__(NUM_THREADS)
+    <span class="hljs-built_in">sgemmWarptiling</span>(<span class="hljs-type">int</span> M, <span class="hljs-type">int</span> N, <span class="hljs-type">int</span> K, <span class="hljs-type">float</span> alpha, <span class="hljs-type">float</span> *A, <span class="hljs-type">float</span> *B,
+                    <span class="hljs-type">float</span> beta, <span class="hljs-type">float</span> *C) {
+  <span class="hljs-type">const</span> uint cRow = blockIdx.y;
+  <span class="hljs-type">const</span> uint cCol = blockIdx.x;
+
+  <span class="hljs-comment">// Placement of the warp in the threadblock tile</span>
+  <span class="hljs-type">const</span> uint warpIdx = threadIdx.x / WARPSIZE; <span class="hljs-comment">// the warp this thread is in</span>
+  <span class="hljs-type">const</span> uint warpCol = warpIdx % (BN / WN);
+  <span class="hljs-type">const</span> uint warpRow = warpIdx / (BN / WN);
+
+  <span class="hljs-comment">// size of the warp subtile</span>
+  <span class="hljs-keyword">constexpr</span> uint WMITER = (WM * WN) / (WARPSIZE * TM * TN * WNITER);
+  <span class="hljs-keyword">constexpr</span> uint WSUBM = WM / WMITER; <span class="hljs-comment">// 64/2=32</span>
+  <span class="hljs-keyword">constexpr</span> uint WSUBN = WN / WNITER; <span class="hljs-comment">// 32/2=16</span>
+
+  <span class="hljs-comment">// Placement of the thread in the warp subtile</span>
+  <span class="hljs-type">const</span> uint threadIdxInWarp = threadIdx.x % WARPSIZE;         <span class="hljs-comment">// [0, 31]</span>
+  <span class="hljs-type">const</span> uint threadColInWarp = threadIdxInWarp % (WSUBN / TN); <span class="hljs-comment">// i%(16/4)</span>
+  <span class="hljs-type">const</span> uint threadRowInWarp = threadIdxInWarp / (WSUBN / TN); <span class="hljs-comment">// i/4</span>
+
+  <span class="hljs-comment">// allocate space for the current blocktile in SMEM</span>
+  __shared__ <span class="hljs-type">float</span> As[BM * BK];
+  __shared__ <span class="hljs-type">float</span> Bs[BK * BN];
+
+  <span class="hljs-comment">// Move blocktile to beginning of A&#x27;s row and B&#x27;s column</span>
+  A += cRow * BM * K;
+  B += cCol * BN;
+  <span class="hljs-comment">// Move C_ptr to warp&#x27;s output tile</span>
+  C += (cRow * BM + warpRow * WM) * N + cCol * BN + warpCol * WN;
+
+  <span class="hljs-comment">// calculating the indices that this thread will load into SMEM</span>
+  <span class="hljs-comment">// we&#x27;ll load 128bit / 32bit = 4 elements per thread at each step</span>
+  <span class="hljs-type">const</span> uint innerRowA = threadIdx.x / (BK / <span class="hljs-number">4</span>);
+  <span class="hljs-type">const</span> uint innerColA = threadIdx.x % (BK / <span class="hljs-number">4</span>);
+  <span class="hljs-keyword">constexpr</span> uint rowStrideA = (NUM_THREADS * <span class="hljs-number">4</span>) / BK;
+  <span class="hljs-type">const</span> uint innerRowB = threadIdx.x / (BN / <span class="hljs-number">4</span>);
+  <span class="hljs-type">const</span> uint innerColB = threadIdx.x % (BN / <span class="hljs-number">4</span>);
+  <span class="hljs-keyword">constexpr</span> uint rowStrideB = NUM_THREADS / (BN / <span class="hljs-number">4</span>);
+
+  <span class="hljs-comment">// allocate thread-local cache for results in registerfile</span>
+  <span class="hljs-type">float</span> threadResults[WMITER * TM * WNITER * TN] = {<span class="hljs-number">0.0</span>};
+  <span class="hljs-comment">// we cache into registers on the warptile level</span>
+  <span class="hljs-type">float</span> regM[WMITER * TM] = {<span class="hljs-number">0.0</span>};
+  <span class="hljs-type">float</span> regN[WNITER * TN] = {<span class="hljs-number">0.0</span>};
+
+  <span class="hljs-comment">// outer-most loop over block tiles</span>
+  <span class="hljs-keyword">for</span> (uint bkIdx = <span class="hljs-number">0</span>; bkIdx &lt; K; bkIdx += BK) {
+    wt::<span class="hljs-built_in">loadFromGmem</span>&lt;BM, BN, BK, rowStrideA, rowStrideB&gt;(
+        N, K, A, B, As, Bs, innerRowA, innerColA, innerRowB, innerColB);
+    __syncthreads();
+    wt::<span class="hljs-built_in">processFromSmem</span>&lt;BM, BN, BK, WM, WN, WMITER, WNITER, WSUBM, WSUBN, TM,
+                        TN&gt;(regM, regN, threadResults, As, Bs, warpRow, warpCol,
+                            threadRowInWarp, threadColInWarp);
+    A += BK;     <span class="hljs-comment">// move BK columns to right</span>
+    B += BK * N; <span class="hljs-comment">// move BK rows down</span>
+    __syncthreads();
+  }
+
+  <span class="hljs-comment">// write out the results</span>
+  <span class="hljs-keyword">for</span> (uint wSubRowIdx = <span class="hljs-number">0</span>; wSubRowIdx &lt; WMITER; ++wSubRowIdx) {
+    <span class="hljs-keyword">for</span> (uint wSubColIdx = <span class="hljs-number">0</span>; wSubColIdx &lt; WNITER; ++wSubColIdx) {
+      <span class="hljs-comment">// move C pointer to current warp subtile</span>
+      <span class="hljs-type">float</span> *C_interim = C + (wSubRowIdx * WSUBM) * N + wSubColIdx * WSUBN;
+      <span class="hljs-keyword">for</span> (uint resIdxM = <span class="hljs-number">0</span>; resIdxM &lt; TM; resIdxM += <span class="hljs-number">1</span>) {
+        <span class="hljs-keyword">for</span> (uint resIdxN = <span class="hljs-number">0</span>; resIdxN &lt; TN; resIdxN += <span class="hljs-number">4</span>) {
+          <span class="hljs-comment">// load C vector into registers</span>
+          float4 tmp = <span class="hljs-keyword">reinterpret_cast</span>&lt;float4 *&gt;(
+              &amp;C_interim[(threadRowInWarp * TM + resIdxM) * N +
+                         threadColInWarp * TN + resIdxN])[<span class="hljs-number">0</span>];
+          <span class="hljs-comment">// perform GEMM update in reg</span>
+          <span class="hljs-type">const</span> <span class="hljs-type">int</span> i = (wSubRowIdx * TM + resIdxM) * (WNITER * TN) +
+                        wSubColIdx * TN + resIdxN;
+          tmp.x = alpha * threadResults[i + <span class="hljs-number">0</span>] + beta * tmp.x;
+          tmp.y = alpha * threadResults[i + <span class="hljs-number">1</span>] + beta * tmp.y;
+          tmp.z = alpha * threadResults[i + <span class="hljs-number">2</span>] + beta * tmp.z;
+          tmp.w = alpha * threadResults[i + <span class="hljs-number">3</span>] + beta * tmp.w;
+          <span class="hljs-comment">// write back</span>
+          <span class="hljs-keyword">reinterpret_cast</span>&lt;float4 *&gt;(
+              &amp;C_interim[(threadRowInWarp * TM + resIdxM) * N +
+                         threadColInWarp * TN + resIdxN])[<span class="hljs-number">0</span>] = tmp;
+        }
+      }
+    }
+  }
+}
+</code></pre>
+<h3 id="源码关键模块逐段解析">源码关键模块逐段解析</h3>
+<ol>
+<li><strong><code>__launch_bounds__(NUM_THREADS)</code> 与编译期常量化</strong>：
+<ul>
+<li><code>const int WARPSIZE = 32;</code> 绕过了内置变量 <code>warpSize</code> 不是 <code>constexpr</code> 的限制，使 <code>WMITER</code>、<code>WSUBM</code>、<code>WSUBN</code>、<code>rowStrideA</code>、<code>rowStrideB</code> 全部成为编译期常量，编译器得以将 <code>processFromSmem</code> 中的所有内层循环彻底展开，并将数组 <code>threadResults</code>、<code>regM</code>、<code>regN</code> 静态映射到物理寄存器（避免回退到慢速 Local Memory）。</li>
+<li><code>__launch_bounds__(NUM_THREADS)</code> 显式告知 NVCC 每个 Block 仅包含 <code>NUM_THREADS</code>（A6000 最优配置下为 <code>128</code>）个线程，方便编译器在寄存器分配与 SM 占用率之间做更激进的调度权衡。</li>
+</ul>
+</li>
+<li><strong><code>wt::loadFromGmem</code>（GMEM → SMEM 128-bit 向量化加载与 A 矩阵转置）</strong>：
+<ul>
+<li>每个线程单步以 <code>float4</code>（128-bit）读取 4 个连续 <code>float</code>。</li>
+<li>对矩阵 $A$：读入 <code>tmp</code> 后按列主序转置写入 <code>As</code>（<code>As[(innerColA * 4 + c) * BM + innerRowA + offset]</code>），使后续 <code>processFromSmem</code> 沿 <code>M</code> 方向读取 <code>As</code> 时访问连续地址，从而生成 <code>LDS.128</code> 指令。</li>
+<li>对矩阵 $B$：直接以 <code>float4</code> 向量化读取并向量化写入 <code>Bs</code>，同时生成 <code>LDG.E.128</code> 与 <code>STS.128</code>。</li>
+</ul>
+</li>
+<li><strong>三级坐标映射（<code>sgemmWarptiling</code> 第 234–246 行）</strong>：
+<ul>
+<li><strong>Block 内 Warp 定位</strong>：<code>warpIdx = threadIdx.x / 32</code>，随后在 <code>(BM / WM) × (BN / WN)</code> 的 Warp 网格中定位 <code>(warpRow, warpCol)</code>。</li>
+<li><strong>Warp 内子块（Warp Subtile）划分</strong>：由模板参数 <code>WNITER</code> 推导出 <code>WMITER = (WM * WN) / (32 * TM * TN * WNITER)</code>，每个 Warp 迭代覆盖 <code>WMITER × WNITER</code> 个子块，单个子块大小为 <code>WSUBM × WSUBN</code>。</li>
+<li><strong>Subtile 内线程定位</strong>：<code>threadIdxInWarp = threadIdx.x % 32</code>，32 个线程按行主序铺满 <code>WSUBM × WSUBN</code>（共 <code>(WSUBM / TM) × (WSUBN / TN) = 32</code> 个线程块位）。</li>
+</ul>
+</li>
+<li><strong><code>wt::processFromSmem</code>（Warp 级寄存器缓存与外积累加）</strong>：
+<ul>
+<li>针对每个 <code>dotIdx ∈ [0, BK)</code>，先一次性将该线程跨越 <code>WMITER</code> 个子块的 <code>WMITER * TM</code> 个 $A$ 元素装入 <code>regM</code>，再将跨越 <code>WNITER</code> 个子块的 <code>WNITER * TN</code> 个 $B$ 元素装入 <code>regN</code>。</li>
+<li>随后在四重循环中执行纯寄存器外积累加，完全复用 <code>regM</code> 与 <code>regN</code>。</li>
+</ul>
+</li>
+<li><strong>向量化 Epilogue 写回（第 286–311 行）</strong>：
+<ul>
+<li>指针 <code>C</code> 预先偏移至当前 Warp 的输出块左上角；外层遍历 <code>WMITER × WNITER</code> 个 Warp 子块，内层沿 <code>TN</code> 维度以步长 <code>4</code> 执行 <code>float4</code> 向量化读-改-写（<code>alpha * acc + beta * C</code>），前提条件为 <code>TN</code> 必须是 4 的倍数。</li>
+</ul>
+</li>
+<li><strong>上游 <code>src/runner.cu</code> 中调优出的两组最优超参</strong>：
+<ul>
+<li><strong>RTX A6000（GA102）</strong>：<code>NUM_THREADS=128, BM=128, BN=128, BK=16, WM=64, WN=64, WNITER=4, TM=8, TN=4</code>（推导出 <code>WMITER=1, WSUBM=64, WSUBN=16</code>）。</li>
+<li><strong>NVIDIA A100（GA100）</strong>：<code>NUM_THREADS=128, BM=64, BN=128, BK=16, WM=32, WN=64, WNITER=1, TM=4, TN=4</code>（推导出 <code>WMITER=4, WSUBM=8, WSUBN=64</code>）。</li>
+</ul>
+</li>
+</ol>
+<hr>
+<h2 id="自动调优脚本scriptskernel10autotunersh">自动调优脚本：<code>scripts/kernel_10_autotuner.sh</code></h2>
+<p>以下为上游仓库用于搜索 Kernel 10 九维模板参数空间的完整自动调优脚本：</p>
+<pre><code class="hljs language-bash"><span class="hljs-meta">#!/usr/bin/env bash</span>
+
+<span class="hljs-built_in">set</span> -u 
+
+<span class="hljs-comment"># Define the range of values for each parameter</span>
+BK_VALUES=(8 16 32 64)
+BM_VALUES=(64 128 256)
+BN_VALUES=(64 128 256)
+WM_VALUES=(32 64 128 256)
+WN_VALUES=(32 64 128 256)
+WNITER_VALUES=(1 2 4 8)
+TM_VALUES=(4 8 16 32)
+TN_VALUES=(4 8 16 32)
+NUM_THREADS_VALUES=(128 256)
+
+<span class="hljs-built_in">cd</span> <span class="hljs-string">&quot;<span class="hljs-subst">$(dirname <span class="hljs-string">&quot;<span class="hljs-variable">$0</span>&quot;</span>)</span>&quot;</span>
+<span class="hljs-built_in">cd</span> <span class="hljs-string">&quot;../build&quot;</span>
+
+RUNNER=<span class="hljs-string">&quot;../src/runner.cu&quot;</span>
+OUTPUT=<span class="hljs-string">&quot;../benchmark_results/kernel_10_autotune_results.txt&quot;</span>
+
+<span class="hljs-comment"># Clear the output file</span>
+<span class="hljs-built_in">echo</span> <span class="hljs-string">&quot;&quot;</span> &gt; <span class="hljs-variable">$OUTPUT</span>
+
+<span class="hljs-comment"># Set GPU to use</span>
+<span class="hljs-built_in">export</span> DEVICE=<span class="hljs-string">&quot;0&quot;</span>
+WARPSIZE=32
+
+
+TOTAL_CONFIGS=<span class="hljs-string">&quot;<span class="hljs-subst">$(( ${#BK_VALUES[@]} * ${#BM_VALUES[@]} * ${#BN_VALUES[@]} * ${#WM_VALUES[@]} * ${#WN_VALUES[@]} * ${#WNITER_VALUES[@]} * ${#TM_VALUES[@]} * ${#TN_VALUES[@]} * ${#NUM_THREADS_VALUES[@]} )</span>)&quot;</span>
+CONFIG_NUM=0
+
+<span class="hljs-comment"># Loop through all combinations of parameters</span>
+<span class="hljs-keyword">for</span> BK <span class="hljs-keyword">in</span> <span class="hljs-string">&quot;<span class="hljs-variable">${BK_VALUES[@]}</span>&quot;</span>; <span class="hljs-keyword">do</span>
+<span class="hljs-keyword">for</span> BM <span class="hljs-keyword">in</span> <span class="hljs-string">&quot;<span class="hljs-variable">${BM_VALUES[@]}</span>&quot;</span>; <span class="hljs-keyword">do</span>
+<span class="hljs-keyword">for</span> BN <span class="hljs-keyword">in</span> <span class="hljs-string">&quot;<span class="hljs-variable">${BN_VALUES[@]}</span>&quot;</span>; <span class="hljs-keyword">do</span>
+<span class="hljs-keyword">for</span> WM <span class="hljs-keyword">in</span> <span class="hljs-string">&quot;<span class="hljs-variable">${WM_VALUES[@]}</span>&quot;</span>; <span class="hljs-keyword">do</span>
+<span class="hljs-keyword">for</span> WN <span class="hljs-keyword">in</span> <span class="hljs-string">&quot;<span class="hljs-variable">${WN_VALUES[@]}</span>&quot;</span>; <span class="hljs-keyword">do</span>
+<span class="hljs-keyword">for</span> WN_ITER <span class="hljs-keyword">in</span> <span class="hljs-string">&quot;<span class="hljs-variable">${WNITER_VALUES[@]}</span>&quot;</span>; <span class="hljs-keyword">do</span>
+<span class="hljs-keyword">for</span> TM <span class="hljs-keyword">in</span> <span class="hljs-string">&quot;<span class="hljs-variable">${TM_VALUES[@]}</span>&quot;</span>; <span class="hljs-keyword">do</span>
+<span class="hljs-keyword">for</span> TN <span class="hljs-keyword">in</span> <span class="hljs-string">&quot;<span class="hljs-variable">${TN_VALUES[@]}</span>&quot;</span>; <span class="hljs-keyword">do</span>
+<span class="hljs-keyword">for</span> NUM_THREADS <span class="hljs-keyword">in</span> <span class="hljs-string">&quot;<span class="hljs-variable">${NUM_THREADS_VALUES[@]}</span>&quot;</span>; <span class="hljs-keyword">do</span>
+<span class="hljs-built_in">echo</span> <span class="hljs-string">&quot;&quot;</span>
+CONFIG_NUM=$(( CONFIG_NUM + <span class="hljs-number">1</span> ))
+<span class="hljs-comment"># skip configurations that don&#x27;t fullfil preconditions</span>
+NUM_WARPS=$(( NUM_THREADS / <span class="hljs-number">32</span> ))
+<span class="hljs-keyword">if</span> ! (( BN % WN == <span class="hljs-number">0</span> &amp;&amp; BM % WM == <span class="hljs-number">0</span> )); <span class="hljs-keyword">then</span>
+  <span class="hljs-built_in">echo</span> <span class="hljs-string">&quot;Error: BN % WN must be 0 and BM % WM must be 0.&quot;</span>
+  <span class="hljs-built_in">continue</span>
+<span class="hljs-keyword">fi</span>
+<span class="hljs-keyword">if</span> ! (( (BN / WN) * (BM / WM) == NUM_WARPS )); <span class="hljs-keyword">then</span>
+  <span class="hljs-built_in">echo</span> <span class="hljs-string">&quot;Error: (BN / WN) * (BM / WM) must be equal to NUM_WARPS.&quot;</span>
+  <span class="hljs-built_in">continue</span>
+<span class="hljs-keyword">fi</span>
+<span class="hljs-keyword">if</span> ! (( (WM * WN) % (WARPSIZE * TM * TN * WN_ITER) == <span class="hljs-number">0</span> )); <span class="hljs-keyword">then</span>
+  <span class="hljs-built_in">echo</span> <span class="hljs-string">&quot;Error: (WM * WN) % (WARPSIZE * TM * TN * WN_ITER) must be 0.&quot;</span>
+  <span class="hljs-built_in">continue</span>
+<span class="hljs-keyword">fi</span>
+WM_ITER=$(( (WM * WN) / (WARPSIZE * TM * TN * WN_ITER) ))
+<span class="hljs-keyword">if</span> ! (( WM % WM_ITER == <span class="hljs-number">0</span> &amp;&amp; WN % WN_ITER == <span class="hljs-number">0</span> )); <span class="hljs-keyword">then</span>
+  <span class="hljs-built_in">echo</span> <span class="hljs-string">&quot;Error: WM % WM_ITER must be 0 and WN % WN_ITER must be 0.&quot;</span>
+  <span class="hljs-built_in">continue</span>
+<span class="hljs-keyword">fi</span>
+<span class="hljs-keyword">if</span> ! (( (NUM_THREADS * <span class="hljs-number">4</span>) % BK == <span class="hljs-number">0</span> )); <span class="hljs-keyword">then</span>
+  <span class="hljs-built_in">echo</span> <span class="hljs-string">&quot;Error: (NUM_THREADS * 4) % BK must be 0.&quot;</span>
+  <span class="hljs-built_in">continue</span>
+<span class="hljs-keyword">fi</span>
+<span class="hljs-keyword">if</span> ! (( (NUM_THREADS * <span class="hljs-number">4</span>) % BN == <span class="hljs-number">0</span> )); <span class="hljs-keyword">then</span>
+  <span class="hljs-built_in">echo</span> <span class="hljs-string">&quot;Error: (NUM_THREADS * 4) % BN must be 0.&quot;</span>
+  <span class="hljs-built_in">continue</span>
+<span class="hljs-keyword">fi</span>
+<span class="hljs-keyword">if</span> ! (( BN % (<span class="hljs-number">16</span> * TN) == <span class="hljs-number">0</span> )); <span class="hljs-keyword">then</span>
+  <span class="hljs-built_in">echo</span> <span class="hljs-string">&quot;Error: BN must be a multiple of 16 * TN.&quot;</span>
+  <span class="hljs-built_in">continue</span>
+<span class="hljs-keyword">fi</span>
+<span class="hljs-keyword">if</span> ! (( BM % (<span class="hljs-number">16</span> * TM) == <span class="hljs-number">0</span> )); <span class="hljs-keyword">then</span>
+  <span class="hljs-built_in">echo</span> <span class="hljs-string">&quot;Error: BM must be a multiple of 16 * TM.&quot;</span>
+  <span class="hljs-built_in">continue</span>
+<span class="hljs-keyword">fi</span>
+<span class="hljs-keyword">if</span> ! (( (BM * BK) % (<span class="hljs-number">4</span> * NUM_THREADS) == <span class="hljs-number">0</span> )); <span class="hljs-keyword">then</span>
+  <span class="hljs-built_in">echo</span> <span class="hljs-string">&quot;Error: (BM * BK) % (4 * NUM_THREADS) must be 0.&quot;</span>
+  <span class="hljs-built_in">continue</span>
+<span class="hljs-keyword">fi</span>
+<span class="hljs-keyword">if</span> ! (( (BN * BK) % (<span class="hljs-number">4</span> * NUM_THREADS) == <span class="hljs-number">0</span> )); <span class="hljs-keyword">then</span>
+  <span class="hljs-built_in">echo</span> <span class="hljs-string">&quot;Error: (BN * BK) % (4 * NUM_THREADS) must be 0.&quot;</span>
+  <span class="hljs-built_in">continue</span>
+<span class="hljs-keyword">fi</span>
+
+<span class="hljs-comment"># Update the parameters in the source code</span>
+sed -i <span class="hljs-string">&quot;s/const uint K10_NUM_THREADS = .*/const uint K10_NUM_THREADS = <span class="hljs-variable">$NUM_THREADS</span>;/&quot;</span> <span class="hljs-variable">$RUNNER</span>
+sed -i <span class="hljs-string">&quot;s/const uint K10_BN = .*/const uint K10_BN = <span class="hljs-variable">$BN</span>;/&quot;</span> <span class="hljs-variable">$RUNNER</span>
+sed -i <span class="hljs-string">&quot;s/const uint K10_BM = .*/const uint K10_BM = <span class="hljs-variable">$BM</span>;/&quot;</span> <span class="hljs-variable">$RUNNER</span>
+sed -i <span class="hljs-string">&quot;s/const uint K10_BK = .*/const uint K10_BK = <span class="hljs-variable">$BK</span>;/&quot;</span> <span class="hljs-variable">$RUNNER</span>
+sed -i <span class="hljs-string">&quot;s/const uint K10_WM = .*/const uint K10_WM = <span class="hljs-variable">$WM</span>;/&quot;</span> <span class="hljs-variable">$RUNNER</span>
+sed -i <span class="hljs-string">&quot;s/const uint K10_WN = .*/const uint K10_WN = <span class="hljs-variable">$WN</span>;/&quot;</span> <span class="hljs-variable">$RUNNER</span>
+sed -i <span class="hljs-string">&quot;s/const uint K10_WNITER = .*/const uint K10_WNITER = <span class="hljs-variable">$WN_ITER</span>;/&quot;</span> <span class="hljs-variable">$RUNNER</span>
+sed -i <span class="hljs-string">&quot;s/const uint K10_TM = .*/const uint K10_TM = <span class="hljs-variable">$TM</span>;/&quot;</span> <span class="hljs-variable">$RUNNER</span>
+sed -i <span class="hljs-string">&quot;s/const uint K10_TN = .*/const uint K10_TN = <span class="hljs-variable">$TN</span>;/&quot;</span> <span class="hljs-variable">$RUNNER</span>
+
+<span class="hljs-comment"># Rebuild the program</span>
+make
+
+<span class="hljs-built_in">echo</span> <span class="hljs-string">&quot;(<span class="hljs-variable">$CONFIG_NUM</span>/<span class="hljs-variable">$TOTAL_CONFIGS</span>): BK=<span class="hljs-variable">$BK</span> BM=<span class="hljs-variable">$BM</span> BN=<span class="hljs-variable">$BN</span> WM=<span class="hljs-variable">$WM</span> WN=<span class="hljs-variable">$WN</span> WN_ITER=<span class="hljs-variable">$WN_ITER</span> TM=<span class="hljs-variable">$TM</span> TN=<span class="hljs-variable">$TN</span> NUM_THREADS=<span class="hljs-variable">$NUM_THREADS</span>&quot;</span> |&amp; <span class="hljs-built_in">tee</span> -a <span class="hljs-variable">$OUTPUT</span>
+<span class="hljs-comment"># Run the benchmark and get the result</span>
+<span class="hljs-comment"># Kill the program after 4 seconds if it doesn&#x27;t finish</span>
+<span class="hljs-built_in">timeout</span> -v 8 ./sgemm 10 | <span class="hljs-built_in">tee</span> -a <span class="hljs-variable">$OUTPUT</span>
+<span class="hljs-keyword">done</span>
+<span class="hljs-keyword">done</span>
+<span class="hljs-keyword">done</span>
+<span class="hljs-keyword">done</span>
+<span class="hljs-keyword">done</span>
+<span class="hljs-keyword">done</span>
+<span class="hljs-keyword">done</span>
+<span class="hljs-keyword">done</span>
+<span class="hljs-keyword">done</span>
+</code></pre>
+<h3 id="调优脚本设计要点">调优脚本设计要点</h3>
+<ul>
+<li><strong>暴力笛卡尔积与前置约束剪枝</strong>：9 个超参的原始组合数高达 $4 \times 3 \times 3 \times 4 \times 4 \times 4 \times 4 \times 4 \times 2 = 73,728$ 种。脚本在调用 <code>make</code> 重新编译之前，先通过 10 条整除与几何守恒检查（与 <code>src/runner.cu</code> 中的 <code>static_assert</code> 一一对应）过滤掉绝大多数非法配置，避免无谓的 NVCC 编译耗时。</li>
+<li><strong>编译期模板注入</strong>：通过 <code>sed -i</code> 直接修改 <code>src/runner.cu</code> 中的 <code>const uint K10_*</code> 常量并增量编译，保证所有分块参数作为模板非类型参数（NTTP）进入 NVCC 优化管线。</li>
+<li><strong>超时保护</strong>：使用 <code>timeout -v 8 ./sgemm 10</code> 防止寄存器严重溢出（Register Spilling）或占用率过低的极端配置拖慢整个搜索任务。</li>
+</ul>
+</article>
+      <section class="endnotes-section" id="footnotes"><h2>本节注释</h2><ol><li id="fn-1">【译者工程注】此处为 Simon 原文中的一处笔误：在随后的完整内核源码 <code>10_kernel_warptiling.cuh</code> 第 234 行中，实际正确的写法是整数除法 <code>const uint warpIdx = threadIdx.x / WARPSIZE;</code>（决定线程属于哪一个 Warp），而取模运算 <code>threadIdx.x % WARPSIZE</code> 计算的是该线程在 Warp 内部的 Lane 索引（<code>threadIdxInWarp</code>，范围 <code>[0, 31]</code>）。 <a class="fn-back" href="#fnref-1">↩ 返回正文</a></li><li id="fn-2">在我的 RTX A6000 上，每个 SM 中有 4 个 Warp 调度器（Warp Scheduler），下面这张图展示了我对这一硬件结构的理解。 <a class="fn-back" href="#fnref-2">↩ 返回正文</a></li><li id="fn-3">完整汇编对比可查看原文附带的 <a href="https://godbolt.org/#z:OYLghAFBqd5TKALEBjA9gEwKYFFMCWALugE4A0BIEAZgQDbYB2AhgLbYgDkAjF%2BTXRMiAZVQtGIHgBYBQogFUAztgAKAD24AGfgCsp5eiyahUAV0wtyKxqiIEh1ZpgDC6embZMQAVnLOAGQImbAA5TwAjbFIpACZyAAd0JWIHJjcPL19E5NShIJDwtiiYnnibbDs0kSIWUiIMz28/CqqhGrqiArDI6LjrWvrGrJbBruCe4r6ygEprdDNSVE4uAFJYgGZg1A8cAGpVjZcJYDJiJDZD3FWtAEF1raYdi2wDo/ElFXqrm/vN7d2r0OLlQSiIhHQPzuDwBLzeILBmHoBAiUL%2Bj2e%2B2B5giRiUAH0AG6xAB0SDRMKegPh5ks%2BNIZmEBA4ZIp0M2ODoIT2LlwAEkAviACJ8gBqEAAsuQ9qEZnsoJK5esAELy2UAWh4coA9GqZjNfhgmGC9sEiHsAOq3ABKqhEfIAWrg3kK9htYodVdrdQB3OoJEQEABerwISj2THQ5qNYOw6gSpF%2Bv21ACpfnsU3sAAJEBJ1dh7ZUSvYAFSQryISFI2BYmFx6FQAGs9ikQ3tBKQ9sXCBxjWk9iIJbhi%2BJUEhgsASenMzm86QC8rQqXy3tK9Xa/Wmy3g68OzK9j3mCkhAOhyOWGOJ1O7hns7n82xCwBpZcVqs1uv0BvN1u7sh7F9Dz7E9B2HPZR3HExr1uW9ZwfS1i27Zk9nQGhwPkYIzAWcN7EYdC2ASMwiGwTA9giABPPYazHPY/VIBJpzvOcCwtJclx7FC0KNewmCwswcIYV4MAIoiSLIyjqKQWj/UYuD50fC0JT5EtcGtV8I16TtUJbMwIjohJVwYCcW2IhJw2CLsD2ZI80mg2D73ky1QmU1T1N4qYtLQpRdP0wzkRMEzsDM00mH3IDjyYOyZwcgsS2LMtXgSaJ1TXD8/NeX923/JDewiqKmPgkslwSvYktIFL31rdLtzbPd2Os4DIunbUkzuGNzTMM0ZQUCV8RLAAJa1cFuIURBdPYygADk9VrbnxfFgC/CIJHmvZCXQAhSPmoxGTHfEIgWJhMAJfEIFCHq%2BsG4bRoNG89nupRgGwNg2Atf1cInCAuqlELzVCaUuqfaUaC/FhzQkBIkCsdtQfNFNbmB2GM2Vch03u9GMcxzGQfQMGyOwWpEdxuGXCVAB2ZU0favZOuEQsl0OV0ppmu7qdp80i3GgA2aQWZg9DjQ6rrlRfRm9mmjZKdZoQTXZpzud5yWqZloW6cU8b3T5%2B62a61iXLUsWPSV6XBZprqivGxWpf5nW6biy2%2BeV025dQa10B9cbN0bPlMHUElyK1gXZa61AMk9r8mx9v31Edu7vT2VQjGWXtzW0ytXl8iz09XSrP2/dKneDun9Kj8bUtrKOSXUPZdStW17SdT0a91bPfMrMMc/XUiO%2BCQvVfNfSw7FkvfYOWIfHlRca6cg1jZtlWzeL/03Y94f/VL3UICn2vZVj/n48ytOV187yIlw7A%2B7jBNF/NRT9fGiB1czVidXlOu7UdZ1M3t7%2Bl2f5yVLWlntbbWKsr6djlhaEQChOZi3VrXJSgCm7xx5tqI2QpNYm1jPGCButoFTzgUuHe%2BtkG6ndGgxmPAuazXuvHROF5nrMFTmhbO5du6hVbv6HSZ9BJ9xvp3D8Uc%2BRMDevRMuudK7V3WBPd%2BDdriSyxujeOqwfDKi0NKDYPAVFCj4XLNhGRhGiIMmLNhQiRFcOkW/fBRDSy7wUfHAg0iIBUO1NIW689nZdTYSvQxFiNiulMb7XxYjN5QJgTYoqwDm6mlcTQ6JEgI5gwynmZYWVOzZ3MKQasdMvbnxCqeYcaN5pKChtWTAq0cZ41uEoFRypOaZhFtowOxTSkkQqUjZUNTVEi1vIuJpc80bxwlOgQkrxcmCVXOgfGwBghMGMtpW4YAuDhlIO7PYxhSLKiWeGDAmQmBoxgiqMWrs1kNOLJmJ8gdVRHP8eBMODTQiByGSM14Lh8QJCIOkqZ%2BltkoSIoRc0580YuDHpTW5EATkezOaC6S9EV63kUnKTMDNYiqlDu4XpKLVSDwxf/PetDdTiHoOYIwPFgA51DEdAgywcJQ0BeOWlXdaIMHoHsUG7CSAFIlIM302Aln0FZeyiasRJoRGINPd0YrzRi2kFRRgKdwxlQEVVPGklAoMSwf3EKIRSAr0ObcwJ0dp5bxfLqNxgdbbmlmdEDI%2BqAkSN9lXMeE8TXT3NXPUBgtwH8NWT6GopBNrYDtWqC6A0hojTGpmNx09GkeqDlq61ur3bXINQ6o1m9t57HdSA%2BN/DE0ZBTfarukjnWTxsdmy%2BOCfXu39YGwt3VephuumNDN5bgFxPjgkhsSTlWYHVIk1lEE/ydmrN5egRBzKhWrDM2MpA6CMDRpU%2BlXdrTYDHRO2pd9AG3h/k5e%2Bv9tHjVWBTLQJItDHp0XG%2BOPohIXhXGaKZ06wzEVIOGE8nD6J5MYKM%2Bgi6kbTu5aordrlv6AddGLY9aiz0XsDkuvY07HlAYASB2xh6IMnug2TS91seV/JfeqNgyRzRfnQAZF5nYvbpRqXdPcEA5YRG9qPMW56FEMdLsCACTc2NMdRWLEW5Mc33Vo3LVCNAVDStuSx1UonxMwt9bWnA%2BqXB8e5QomTBNQVi3k58wNtwBNowxku2VRACLjWrGaaICYCb4g%2BEQYERmMxXAgAZxR6wub3FUV9JgOq9UwvU0QJFAEYX5vcDBKN2iDSqPPT4bDLmCWrnnMaJIKg9gwR9OOPCYIzgBWIHF1LXTlReZ1ba28sqVR7C0IF2BqLtXRF8%2BV/zaGDUESroHDG1TalFZtaF0rMKtS9OLOVxN9WauNZi2XFrAc43tYK110gJWo0wtiFVwbNXhvu0OaNmgYmCZNYCS1oMbX0Ydc8yF%2BgYWs0wo2Ct4L3m6sbb89t8Te3VwtZ9EdmD0I7pCf/HRrq/nxpSc4jt6VNXtMBpwCm5TtzY3Saexpm5rpwd1v0999G5nhCWerEQGzLAwT2dhrKtMGxcDObR1jNznTOvrZ9NcrbIOqtYtq/N9wqpwsxci2ovbeWMYY5fVZnHtmCfEyJ05nnrnYhc0pqdu7SbaePYZ7eJnZ22dZoi7U6LsW0eff5vdYp5EnhsKUBAdtX3ddpPlHLTAUZ2OSabtbogtuQWw806ih3UdUfm/i0kQipLXhPtneGPc6X3AZ3erw8nFu/vFxELpHxTG7cKL9XH92TuEIkIUUc1FyeIjx/UJ7xRUe5YEEB03EvHG4pNyz8qAgBfC/wewMAQDyoc9553at1UjjxuM3F1jE7hX3ejzOUqGr%2Bl4XPw77RWPufU9D8tPgjvvfC/eNT%2BYsRoHgv9ME5jHXFOsN5eE11HPBiE%2BuiB8f9wae9ZIMz7x7P0%2BT/54OBTcXh%2B6bl8T53%2BEqHb%2BU1RbX5/bfLGBDWpC/egUuX%2BTfbvfxJfDGKnTzQfauB5EfbFf0e5eWcrMAiA%2BfcJTTSPeve6fRS/NfAySAobLfcXXfHfffM3LGeOOMSoUSWFD5CZNgMGNgMwX9SPN/AeafNvZjJuVvWfKRI4dPG/OnP/FvPg4QuvLGHgqfXSR/UvJPB/S/BPEFa/VSKvO/KQxQtQp/SDJfeOIlElHtMqCqJlUdTgjdfA9GeQ0dKOQbT/BvJQRw7/SvX/FUBw32CUWQ%2BvewtdKOBmZw7w9QYIkFIqbQyQ0I2UQA2A9GbxNdaw2bIQn0bA%2B2crUI3w28R%2BZDNSX%2BFA%2BIggrGCALAufSJOTQI32RDcDXjGA2wgggDUA6QtI8oyfLIw9NMBo%2BvEA1RMopA2xSo1w6oig7o%2B6KgwvCY6gnRSPKYqYzbMFV0F3DGeOQjUZZ8dCPZHCR9AgYAJAOzNHCQvjF8ZFUhPYNY14HpX1cMa3H0fZNHfXQ3XOY3U3fmHXXDH0ANYiPDClFw5IxdX7OWVI23M/QQloq/RBLQzw%2B/FPVogwl/NHeQ/o5Q7FVQ8A9QvdcQ13XQiIR/Pw%2BLC4nkUqDaTHL5cCRYbJAeLhU%2BIFbgpGFMN5CzANR8MWEFcrUo8EufMJIsQLJnZE5%2BaxI7H7TsaPc0LIlElwtwivVTVUcUxHCafEuwwErqGIiU1UivR5BRdUuo10aNQw7o%2BOIVEFUZOwf8B9BvGdF9ajL3bGQnV7YxW5PnLHazIXI4BzYnUnIoseLmRk0k5kTrFfNIkg9vIYxw3kvAm04o5fXOAxYMsgsHKosI9XKLUYyMpRXUMqDsR8AAcWHGLDMASEsG%2BIsmnSX2pi6g/1dA5NhPSPaMTOyMzFyP3VsUKLGKjIUNxP0J3SZxiKFMxhMwSCdTFghihlvESPXQK3Lxq01xhSiFqDHJaxjmm0UQHP9nGhHJYDHNzlXQnNqSnNVC0W7xqznM3MzFXKmyAP7IO3XPoEhlPN7R3P%2BNUX3L2A9CPNVBPIXMHMO2XKxlXNXluQ3K3JXSSPHUnKuzQ2PIJnvP/L7JWN9C%2BLGQvEbCXydPomx1x3xzdLtI9LJzTIp0l19JfX9M80DOCVINLDrOGPUAbP3COTbPbKIPALjMGMyMTJqM5xnJMQIjgufxmJtLmJoLeKEovS4DmHoG4B8H4G8C4B0HIHQG4BcAUCFBgmUx0JbAWCWCBE2D4HICIG0DErmEbF8FPUmjJg2E0XMo2AAE5YgeAfANgyYuZDBuBpB%2BA2AQAyYyYSQeZJppARVpAtAfAyhYhNhyAZK5KFKuB%2BAlAQB1F9LZKxLyA4BYAUAFhcwiJKBqBhIEhBJSBQh2AVgJQAg%2BQ1JSNzQZAz0SQpL/BCASAIcDBBBhAxAJBOAZA5BhBlA1BNBEryB9AeByBPiWAEhuA%2BBxLJLpKDL5LuAAB5f5IiTiGUUUFwEFMoKqngeUNwAiPKseTRGYfgBKnQOYCAFAHKvKrKiFdAbaxgGIJgQkVAVAMoLQMwAanAQkalbAUUAgbAH0GapKCK/gedK06gCIKasVVgUgciUa/gcGuociGaiIXQSoBK3S4SFOGapgegKG3qnANgkwSQHGggasKoUZWK3qhg8wYiaGygTHCS3q5ECIecSGtwHAKanTDy3gJKkGFgYAJQL6n6v65gampq0QIlNq2QEWrqjQKa/qwwYwUwCwKwBm2KyAOYcqtIMm9UGajYPYdUIUUIIUXAZUBQbM3W9UJ6HVJJdUDAHARmOoMcRmHK0SfESaZym2i%2BGA1RJ24iF25ypQNgX2w9dUdUD5dQPHdUdWmWRmdUQkXWxER26vHgMmGK7AWwewRwCAZwYYbwAawICYIoEoAwZLPIdIdwJoIu3IdOpgboAu6YawVO5G6oMYbOgwVoKujoeoGuzSVu5usurIAasEToLujyKQOYJQTS5YUelyrgGqgG6argJala4Vda%2BUfAYgf8B4LUA6gy/UcgcsWsPoE3aety8gDy0KkkDYYKnwMmey6y6QMyry5yueqKmKgwQ6wy8gYynwU9WIayngHgIKry6y8yvysmaejYSa3ql%2BvSne5KxAE6kAN6j6i6s6m6gqjgbgUIZa1a0kU9XSpByergEQW4EQMaCAf232/a2q9ehqgakWlqyQdqyWlQaW3q2WtutIJwI6Fu3Oo6Yewuga4uqunhnIFIKu/huujh9oXuvZVuhutoJgDu8YQobugemR8utRoe/O1RuYT5bAbATaOK8ameyByK7gIUbAd61Jfmm9TsLBpetavB1euqjenS6ULa3Km63aremBxK3e4y6QaykkMmLQSaSaO%2B0KrQSXey2QOmk%2B5%2B7gV%2B%2BKne4x2IUx/gaB9%2B3e0ZV9Th6QIAA%3D">Godbolt 链接</a>。 <a class="fn-back" href="#fnref-3">↩ 返回正文</a></li><li id="fn-4">NVIDIA 官方的 <a href="https://github.com/NVIDIA/cutlass/blob/master/media/docs/efficient_gemm.md">CUTLASS 高效 GEMM 文档</a> 对 Warptiling 进行了更加深入的剖析，其中的层次可视化图示极具启发性。 <a class="fn-back" href="#fnref-4">↩ 返回正文</a></li><li id="fn-5">【译者数据核对】根据上游仓库 <code>README.md</code> 的实测基准表，19.72 TFLOP/s（<code>19,721.0 GFLOP/s</code>，cuBLAS 的 84.8%）提升至 21.78 TFLOP/s（<code>21,779.3 GFLOP/s</code>，cuBLAS 的 93.7%）是在 <strong>RTX A6000（GA102）</strong> 4096×4096 尺寸下的实测数据；而紧随其后的多尺寸对比折线图（FP32 峰值接近 19.5 TFLOP/s）则是在 <strong>NVIDIA A100（GA100）</strong> 上生成的。 <a class="fn-back" href="#fnref-5">↩ 返回正文</a></li><li id="fn-6">这张多尺寸对比图是在 NVIDIA A100 上生成的，因此纵轴的绝对 FLOP/s 数值与 RTX A6000 上的结果有所不同。 <a class="fn-back" href="#fnref-6">↩ 返回正文</a></li><li id="fn-7">这大概也解释了为什么编译好的 cuBLAS 动态库体积高达 500 MB。要打印其中的所有内核名称，可以运行：<code>cuobjdump --list-text &lt;cublas location&gt;</code>。 <a class="fn-back" href="#fnref-7">↩ 返回正文</a></li><li id="fn-8">我针对 4096 以内的所有方阵维度都发起过矩阵乘法测试，一共观察到了 16 个不同的 SGEMM 内核。这里有一份<a href="https://gist.github.com/Chillee/f86675147366a7a0c6e244eaa78660f7#file-4-matmul-bench-py-L11">追踪 cuBLAS 实际启动内核的脚本</a>（感谢 <a href="https://horace.io/">Horace He</a> 分享）。 <a class="fn-back" href="#fnref-8">↩ 返回正文</a></li><li id="fn-9">此处的内核追踪数据是通过 <a href="https://developer.nvidia.com/nsight-systems">Nsight Systems</a> 命令行工具采集的。 <a class="fn-back" href="#fnref-9">↩ 返回正文</a></li><li id="fn-10">请记住，L2 缓存是面向全局内存（Global Memory）的缓存，且整张 GPU 共享同一块 L2 缓存。 <a class="fn-back" href="#fnref-10">↩ 返回正文</a></li><li id="fn-11">如果对具体实现感兴趣，可以查看<a href="https://github.com/siboehm/SGEMM_CUDA/commit/9a4dd77232d416649c13401c2382cdf95ded3760">此次提交记录</a>。 <a class="fn-back" href="#fnref-11">↩ 返回正文</a></li></ol></section>
+      <nav class="chapter-pager" aria-label="章节导航">
+        <a class="pager-card prev" href="../k9-autotuning/"><span class="pager-dir">← 上一章 (Part 8)</span><span class="pager-title">K9：模板化自动调优</span></a>
+        <a class="pager-card next" href="../k11-k12-double-buffering/"><span class="pager-dir">下一章 (Part 10) →</span><span class="pager-title">K11–K12：双缓冲与前沿延伸</span></a>
+      </nav>
+    </main>
+    <aside class="toc-sidebar" aria-label="本页目录"><div class="toc-title">本页目录</div><ul class="toc-list"><li class="toc-h2"><a href="#三级分块结构与-warp-抽象">三级分块结构与 Warp 抽象</a></li><li class="toc-h2"><a href="#warptiling-核心循环代码与几何结构">Warptiling 核心循环代码与几何结构</a></li><li class="toc-h2"><a href="#自动调优结果与多尺寸-cublas-性能对比">自动调优结果与多尺寸 cuBLAS 性能对比</a></li><li class="toc-h2"><a href="#负结果记录threadblock-swizzling-与循环重排">负结果记录：Threadblock Swizzling 与循环重排</a></li><li class="toc-h2"><a href="#完整源码参考srckernels10kernelwarptilingcuh">完整源码参考：src/kernels/10_kernel_warptiling.cuh</a></li><li class="toc-h3"><a href="#源码关键模块逐段解析">源码关键模块逐段解析</a></li><li class="toc-h2"><a href="#自动调优脚本scriptskernel10autotunersh">自动调优脚本：scripts/kernel_10_autotuner.sh</a></li><li class="toc-h3"><a href="#调优脚本设计要点">调优脚本设计要点</a></li></ul></aside>
+  </div>
+  <div class="lightbox" id="imgLightbox" hidden><img id="lightboxImg" src="" alt="" /></div>
+  <script src="../assets/app.js"></script>
+  
+</body>
+</html>

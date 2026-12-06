@@ -1,0 +1,189 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Kernel 2：Global Memory 合并访存与 Warp 线程索引重排 · 完整译文版 · SGEMM_CUDA</title>
+  <meta name="description" content="1,986 GFLOP/s（8.5% cuBLAS）：一行索引交换带来 6.4x 暴涨的硬件突发传输机制" />
+  <link rel="stylesheet" href="../assets/styles.css" />
+  <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/highlight.js@11.10.0/styles/github-dark.min.css" />
+  <script>
+    window.MathJax = {
+      tex: { inlineMath: [['$', '$'], ['\\(', '\\)']], displayMath: [['$$', '$$'], ['\\[', '\\]']], processEscapes: true, tags: 'ams' },
+      options: { skipHtmlTags: ['script', 'noscript', 'style', 'textarea', 'pre', 'code'] }
+    };
+  </script>
+  <script id="MathJax-script" async src="https://cdn.jsdelivr.net/npm/mathjax@3/es5/tex-mml-chtml.js"></script>
+</head>
+<body>
+  <div class="progress-bar" id="readProgress"></div>
+  <header class="site-header">
+    <div class="header-left">
+      <button type="button" class="menu-btn" id="menuToggle" aria-label="打开章节目录">☰</button>
+      <a class="brand" href="../index.html">SGEMM_CUDA<span>完整译文版</span></a>
+    </div>
+    <div class="header-right">
+      <nav class="version-switch" aria-label="切换阅读版本">
+        <a href="../guide/k2-coalescing/" class="">交互精学版</a>
+        <a href="./" class="active">完整译文版</a>
+      </nav>
+      <a class="icon-btn" href="https://siboehm.com/articles/22/CUDA-MMM" target="_blank" rel="noopener">原著 Worklog ↗</a>
+      <a class="icon-btn" href="https://github.com/Seanium/sgemm-cuda-cn" target="_blank" rel="noopener" aria-label="GitHub 仓库" title="查看 GitHub 仓库">
+        <svg viewBox="0 0 16 16" width="16" height="16" fill="currentColor" aria-hidden="true"><path d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27.68 0 1.36.09 2 .27 1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.013 8.013 0 0016 8c0-4.42-3.58-8-8-8z"/></svg>
+      </a>
+      <button type="button" class="icon-btn" id="themeToggle">☾ 深色</button>
+    </div>
+  </header>
+  <div class="sidebar-backdrop" id="sidebarBackdrop" hidden></div>
+  <div class="page-shell">
+    <aside class="sidebar" id="sidebarNav" aria-label="全书章节导航"><div class="sidebar-group-title">基线与内存优化</div>
+<a class="nav-link" href="../index.html"><span class="nav-part">P0</span><span>总览与基准测试全景</span></a>
+<a class="nav-link" href="../k1-naive/"><span class="nav-part">P1</span><span>K1：朴素实现与理论下界</span></a>
+<a class="nav-link active" href="../k2-coalescing/"><span class="nav-part">P2</span><span>K2：Global Memory 合并</span></a>
+<a class="nav-link" href="../k3-smem-blocking/"><span class="nav-part">P3</span><span>K3：共享内存分块缓存</span></a>
+<div class="sidebar-group-title">分块与向量化</div>
+<a class="nav-link" href="../k4-1d-blocktiling/"><span class="nav-part">P4</span><span>K4：1D Blocktiling</span></a>
+<a class="nav-link" href="../k5-2d-blocktiling/"><span class="nav-part">P5</span><span>K5：2D Blocktiling</span></a>
+<a class="nav-link" href="../k6-vectorize/"><span class="nav-part">P6</span><span>K6：float4 向量化与转置</span></a>
+<div class="sidebar-group-title">进阶调优与前沿</div>
+<a class="nav-link" href="../k7-k8-bank-conflicts/"><span class="nav-part">P7</span><span>K7–K8：Bank Conflict 实测</span></a>
+<a class="nav-link" href="../k9-autotuning/"><span class="nav-part">P8</span><span>K9：模板化自动调优</span></a>
+<a class="nav-link" href="../k10-warptiling/"><span class="nav-part">P9</span><span>K10：Warptiling 三级分块</span></a>
+<a class="nav-link" href="../k11-k12-double-buffering/"><span class="nav-part">P10</span><span>K11–K12：双缓冲与前沿延伸</span></a></aside>
+    <main class="article-wrap">
+      <header class="chapter-header">
+        <div class="chapter-kicker">Part 2 · 完整译文版</div>
+        <h1 class="chapter-title">Kernel 2：Global Memory 合并访存与 Warp 线程索引重排</h1>
+        <p class="chapter-subtitle">1,986 GFLOP/s（8.5% cuBLAS）：一行索引交换带来 6.4x 暴涨的硬件突发传输机制</p>
+        <div class="chapter-meta">
+          <span>原著：<a href="https://github.com/siboehm/SGEMM_CUDA" target="_blank" rel="noopener">siboehm/SGEMM_CUDA ↗</a></span>
+          <span>·</span>
+          <a href="../guide/k2-coalescing/">切换至交互精学版 →</a>
+        </div>
+      </header>
+      <article class="prose"><p>在 <a href="../k1-naive/">Kernel 1</a> 中，我们的朴素 CUDA SGEMM 在 RTX A6000 上仅跑出了 309.0 GFLOP/s（约为 cuBLAS 的 1.3%），Profiling 显示其全局显存（GMEM）吞吐量低至 15 GB/s。本章将从 GPU 硬件执行单元 <strong>Warp</strong> 的线程组织机制切入，通过修改短短两行线程索引映射代码，实现<strong>全局内存合并访存（Global Memory Coalescing）</strong>，一举将带宽利用率提升至 110 GB/s、算力拉升 6.4 倍至 1,986.5 GFLOP/s。</p>
+<h2 id="kernel-2全局内存合并访存global-memory-coalescing">Kernel 2：全局内存合并访存（Global Memory Coalescing）</h2>
+<p>在深入全局内存合并访存之前，我们首先需要理解 <strong>Warp（线程束）</strong> 的概念。</p>
+<p>在执行阶段，一个线程块（Block）中的所有线程会被划分为若干个称为 <strong>Warp</strong> 的执行单元，每个 Warp 包含 32 个线程。随后，Warp 会被分配给 <strong>Warp Scheduler（线程束调度器）</strong>——也就是实际执行指令的物理核心<button type="button" class="fn-ref" id="fnref-1" data-fn="1">[1]</button><span class="fn-inline" id="fn-inline-1" hidden><strong>[注 1]</strong> 在 Volta 架构之前，同一个 Warp 中的所有线程总是共享同一条指令流。当遇到条件分支时，未进入该分支的线程会通过所谓的活跃掩码（active mask）被屏蔽。然而从 Volta 架构开始（引入独立线程调度 Independent Thread Scheduling），依赖这种“Warp 同步（warp-synchronous）”行为已不再安全，因为即便是在同一个 Warp 内部，来自不同分支的指令也可能交错执行。</span>。每个流式多处理器（SM，Streaming Multiprocessor）内部共有 4 个 Warp Scheduler。</p>
+<p>线程向 Warp 的分组依据是<strong>连续的线性 <code>threadId</code></strong>。如果我们将 <code>blockDim</code> 配置为多维结构，那么每个线程的线性 <code>threadId</code> 按如下公式计算：</p>
+<pre><code class="hljs language-cpp">threadId = threadIdx.x + blockDim.x * (threadIdx.y + blockDim.y * threadIdx.z)
+</code></pre>
+<p>随后，具有相邻 <code>threadId</code> 的线程会被划入同一个 Warp。下面我用缩小的“Warp 大小”= 8 个线程来示意这一映射关系（真实硬件中的 Warp 始终包含 32 个线程）<button type="button" class="fn-ref" id="fnref-2" data-fn="2">[2]</button><span class="fn-inline" id="fn-inline-2" hidden><strong>[注 2]</strong> 我习惯把 <code>threadId</code> 的三个维度 <code>(x, y, z)</code> 看作是“列主序（column-major）”排列的，因为第一维 <code>x</code> 才是在“Warp 空间”中连续变化的维度。我不知道其他人是否使用这个叫法，但这能让概念对我而言更加清晰。</span>：</p>
+<figure class="book-figure"><img src="../assets/images/threadId_to_warp_mapping.png" alt="多维 blockDim 线程索引向线性 threadId 与 Warp 映射示意图（图中以 8 线程/Warp 示意，真实硬件为 32 线程/Warp）" loading="lazy" /><figcaption>多维 blockDim 线程索引向线性 threadId 与 Warp 映射示意图（图中以 8 线程/Warp 示意，真实硬件为 32 线程/Warp）</figcaption></figure>
+<p>Warp 的概念之所以对这第二个 Kernel 至关重要，是因为<strong>属于同一个 Warp 的线程所发起的连续内存访问，可以被硬件合并（group）并作为单次内存事务来执行</strong>。这种机制被称为<strong>全局内存合并访存（Global Memory Coalescing）</strong>。它是优化 Kernel 的 GMEM 访存以逼近峰值带宽时，最核心、最必须牢记在心的原则。</p>
+<p>下面是一个示例：同一个 Warp 内的线程发起了连续的内存访问，硬件将它们合并，从而使每个 Warp 仅用 2 次 32B 加载事务就完成了 8 次内存访问：</p>
+<figure class="book-figure"><img src="../assets/images/GMEM_coalescing.png" alt="全局内存合并访存示例：同 Warp 内 8 个线程的连续 float 访问被合并为 2 次 32B 突发加载" loading="lazy" /><figcaption>全局内存合并访存示例：同 Warp 内 8 个线程的连续 float 访问被合并为 2 次 32B 突发加载</figcaption></figure>
+<p>在真实硬件中，GPU 支持 <strong>32B、64B 和 128B</strong> 的内存访问事务。因此，如果 Warp 中的每个线程都从全局内存加载一个 32 位 <code>float</code>（4 字节），Warp 调度器（更准确地说是 MIO / 访存子系统）就可以将这 $32 \times 4\text{ B} = 128\text{ B}$ 的加载合并为<strong>单次 128B 内存事务</strong>。</p>
+<p>但这只有在所加载的 <code>float</code> 在内存中<strong>连续存放</strong>且访问地址<strong>对齐</strong>时才成立<button type="button" class="fn-ref" id="fnref-3" data-fn="3">[3]</button><span class="fn-inline" id="fn-inline-3" hidden><strong>[注 3]</strong> 从这个角度看，在 GPU 上优化全局内存合并访存，与在 CPU 上优化缓存行（Cache Line）利用率有着诸多相似之处。</span>。有趣的是，为了触发合并访存，同一个 Warp 内的线程只需要整体上访问一段连续的内存地址，而<strong>并不要求地址顺序与线程在 Warp 内的序号保持单调一致</strong>，如下图所示：</p>
+<figure class="book-figure"><img src="../assets/images/random_access_coalescing.png" alt="乱序但仍可合并的访存示意：只要同 Warp 内线程访问的目标地址落在同一连续对齐区间内，即便线程序号与地址顺序交错，硬件仍可合并为少量事务" loading="lazy" /><figcaption>乱序但仍可合并的访存示意：只要同 Warp 内线程访问的目标地址落在同一连续对齐区间内，即便线程序号与地址顺序交错，硬件仍可合并为少量事务</figcaption></figure>
+<p>反之，如果地址不连续，或由于其他原因无法合并，GPU 就不得不发出尽可能多的 32B 加载事务来取回所有 <code>float</code>，从而造成严重的带宽浪费。对我们的朴素 Kernel（Kernel 1）进行 Profiling 时，就能直观地看到非合并访存带来的灾难性后果——GMEM 吞吐量仅有 <strong>15 GB/s</strong>。</p>
+<h3 id="回顾-kernel-1-的索引映射与非合并访存根因">回顾 Kernel 1 的索引映射与非合并访存根因</h3>
+<p>回看上一个 Kernel，我们是这样将结果矩阵 $C$ 中的元素分配给线程的：</p>
+<pre><code class="hljs language-cpp"><span class="hljs-type">const</span> uint x = blockIdx.x * blockDim.x + threadIdx.x;
+<span class="hljs-type">const</span> uint y = blockIdx.y * blockDim.y + threadIdx.y;
+</code></pre>
+<p>由于 <code>threadIdx.x</code> 决定了行号 <code>x</code>，同一个 Warp 中的线程（即具有连续 <code>threadIdx.x</code>、相同 <code>threadIdx.y</code> 的线程）在读取矩阵 $A$ 时，访问的是<strong>不同行</strong>的同一列元素 <code>A[x * K + i]</code>，在行主序存储下这些地址彼此相隔 $K$ 个元素，完全不连续。朴素 Kernel 访问矩阵 $A$ 内存的模式如下所示：</p>
+<figure class="book-figure"><img src="../assets/images/Naive_kernel_mem_coalescing.png" alt="Kernel 1（朴素实现）的非合并访存模式：同 Warp 线程的连续 threadIdx.x 沿矩阵列方向跨行访问 A，导致每次访问跨度为 K 个元素，无法合并" loading="lazy" /><figcaption>Kernel 1（朴素实现）的非合并访存模式：同 Warp 线程的连续 threadIdx.x 沿矩阵列方向跨行访问 A，导致每次访问跨度为 K 个元素，无法合并</figcaption></figure>
+<h3 id="重排线程映射实现全局内存合并">重排线程映射实现全局内存合并</h3>
+<p>为了启用合并访存，我们可以改变将结果矩阵 $C$ 的位置分配给线程的方式。改变之后的全局内存访问模式如下图所示：</p>
+<figure class="book-figure"><img src="../assets/images/Naive_kernel_improved_access.png" alt="Kernel 2 改进后的合并访存模式：同 Warp 线程共享相同的行号（广播读取 A 的同一元素），同时沿列方向连续读取行主序存储的 B 与 C，触发 128B 合并事务" loading="lazy" /><figcaption>Kernel 2 改进后的合并访存模式：同 Warp 线程共享相同的行号（广播读取 A 的同一元素），同时沿列方向连续读取行主序存储的 B 与 C，触发 128B 合并事务</figcaption></figure>
+<p>要实现这一优化，我们只需要修改 Kernel 开头的两行代码：</p>
+<pre><code class="hljs language-cpp"><span class="hljs-type">const</span> <span class="hljs-type">int</span> x = blockIdx.x * BLOCKSIZE + (threadIdx.x / BLOCKSIZE);
+<span class="hljs-type">const</span> <span class="hljs-type">int</span> y = blockIdx.y * BLOCKSIZE + (threadIdx.x % BLOCKSIZE);
+
+<span class="hljs-keyword">if</span> (x &lt; M &amp;&amp; y &lt; N) {
+  <span class="hljs-type">float</span> tmp = <span class="hljs-number">0.0</span>;
+  <span class="hljs-keyword">for</span> (<span class="hljs-type">int</span> i = <span class="hljs-number">0</span>; i &lt; K; ++i) {
+    tmp += A[x * K + i] * B[i * N + y];
+  }
+  C[x * N + y] = alpha * tmp + beta * C[x * N + y];
+}
+</code></pre>
+<p>并在 Host 端按如下方式启动该 Kernel<button type="button" class="fn-ref" id="fnref-4" data-fn="4">[4]</button><span class="fn-inline" id="fn-inline-4" hidden><strong>[注 4]</strong> 这一点对我来说最初并不显而易见，但启用 GMEM 合并访存<strong>并不会改变编译生成的底层汇编代码</strong>（可对照 Godbolt 上的 SASS 输出验证）。访存合并是由 GPU 硬件在 Kernel <strong>运行时（runtime）</strong>动态完成的。仔细一想这完全合乎逻辑：合并访存需要地址对齐，而矩阵指针是作为函数参数在运行时传入的，编译器在编译期根本无法保证其对齐性。另外，从汇编中还可以看到，即便内层循环次数 <code>K</code> 在编译期未知，编译器依然对内层循环进行了部分循环展开（partial unrolling）——非常有意思！</span>：</p>
+<pre><code class="hljs language-cpp"><span class="hljs-comment">// gridDim 保持不变</span>
+<span class="hljs-function">dim3 <span class="hljs-title">gridDim</span><span class="hljs-params">(CEIL_DIV(M, <span class="hljs-number">32</span>), CEIL_DIV(N, <span class="hljs-number">32</span>))</span></span>;
+<span class="hljs-comment">// 将 blockDim 改为一维，但保持每个 Block 的线程总数（1024）不变</span>
+<span class="hljs-function">dim3 <span class="hljs-title">blockDim</span><span class="hljs-params">(<span class="hljs-number">32</span> * <span class="hljs-number">32</span>)</span></span>;
+sgemm_coalescing&lt;&lt;&lt;gridDim, blockDim&gt;&gt;&gt;(M, N, K, alpha, A, B, beta, C);
+</code></pre>
+<h3 id="性能结果">性能结果</h3>
+<p>开启全局内存合并访存后，GMEM 有效吞吐量从 <strong>15 GB/s</strong> 飙升至 <strong>110 GB/s</strong>。在 $4096 \times 4096$ FP32 SGEMM 基准测试中，性能从第一个朴素 Kernel 的约 <strong>300 GFLOP/s</strong>（精确值 <code>309.0 GFLOP/s</code>，占 cuBLAS 的 1.3%）跃升至接近 <strong>2,000 GFLOP/s</strong>（精确值 <code>1,986.5 GFLOP/s</code>，占 cuBLAS 的 8.5%），仅靠两行索引映射修改就获得了 <strong>6.4 倍</strong>的巨大加速。</p>
+<p>在下一个 Kernel 中，我们将利用 GPU 高速的片上存储——<strong>共享内存（Shared Memory）</strong>——来显式缓存会被重复读取的数据，进一步突破全局显存带宽与访存延迟瓶颈。</p>
+<hr>
+<h2 id="完整上游源码与逐行注解">完整上游源码与逐行注解</h2>
+<h3 id="源文件srckernels2kernelglobalmemcoalescecuh">源文件：<code>src/kernels/2_kernel_global_mem_coalesce.cuh</code></h3>
+<p>以下为 <code>siboehm/SGEMM_CUDA</code> 仓库中 Kernel 2 的完整未删减 CUDA 源码：</p>
+<pre><code class="hljs language-cpp"><span class="hljs-meta">#<span class="hljs-keyword">pragma</span> once</span>
+
+<span class="hljs-meta">#<span class="hljs-keyword">include</span> <span class="hljs-string">&lt;cassert&gt;</span></span>
+<span class="hljs-meta">#<span class="hljs-keyword">include</span> <span class="hljs-string">&lt;cstdio&gt;</span></span>
+<span class="hljs-meta">#<span class="hljs-keyword">include</span> <span class="hljs-string">&lt;cstdlib&gt;</span></span>
+<span class="hljs-meta">#<span class="hljs-keyword">include</span> <span class="hljs-string">&lt;cublas_v2.h&gt;</span></span>
+<span class="hljs-meta">#<span class="hljs-keyword">include</span> <span class="hljs-string">&lt;cuda_runtime.h&gt;</span></span>
+
+<span class="hljs-keyword">template</span> &lt;<span class="hljs-type">const</span> uint BLOCKSIZE&gt;
+<span class="hljs-function">__global__ <span class="hljs-type">void</span> <span class="hljs-title">sgemm_global_mem_coalesce</span><span class="hljs-params">(<span class="hljs-type">int</span> M, <span class="hljs-type">int</span> N, <span class="hljs-type">int</span> K, <span class="hljs-type">float</span> alpha,
+                                          <span class="hljs-type">const</span> <span class="hljs-type">float</span> *A, <span class="hljs-type">const</span> <span class="hljs-type">float</span> *B,
+                                          <span class="hljs-type">float</span> beta, <span class="hljs-type">float</span> *C)</span> </span>{
+  <span class="hljs-type">const</span> <span class="hljs-type">int</span> cRow = blockIdx.x * BLOCKSIZE + (threadIdx.x / BLOCKSIZE);
+  <span class="hljs-type">const</span> <span class="hljs-type">int</span> cCol = blockIdx.y * BLOCKSIZE + (threadIdx.x % BLOCKSIZE);
+
+  <span class="hljs-comment">// if statement is necessary to make things work under tile quantization</span>
+  <span class="hljs-keyword">if</span> (cRow &lt; M &amp;&amp; cCol &lt; N) {
+    <span class="hljs-type">float</span> tmp = <span class="hljs-number">0.0</span>;
+    <span class="hljs-keyword">for</span> (<span class="hljs-type">int</span> i = <span class="hljs-number">0</span>; i &lt; K; ++i) {
+      tmp += A[cRow * K + i] * B[i * N + cCol];
+    }
+    C[cRow * N + cCol] = alpha * tmp + beta * C[cRow * N + cCol];
+  }
+}
+</code></pre>
+<h3 id="源码关键点逐行剖析">源码关键点逐行剖析</h3>
+<div class="table-wrap"><table>
+<thead>
+<tr>
+<th style="text-align:left">代码行</th>
+<th style="text-align:left">实现细节与工程考量</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td style="text-align:left"><code>template &lt;const uint BLOCKSIZE&gt;</code></td>
+<td style="text-align:left">将分块边长 <code>BLOCKSIZE</code>（调用时设为 <code>32</code>）作为编译期模板常量传入。因为 <code>32</code> 是 2 的幂，NVCC 会把后续的 <code>/ BLOCKSIZE</code> 和 <code>% BLOCKSIZE</code> 分别编译为单周期的右移 <code>&gt;&gt; 5</code> 与按位与 <code>&amp; 31</code>，彻底消除昂贵的整数除法/取模指令。</td>
+</tr>
+<tr>
+<td style="text-align:left"><code>const int cRow = blockIdx.x * BLOCKSIZE + (threadIdx.x / BLOCKSIZE);</code></td>
+<td style="text-align:left">在一维 <code>blockDim(32 * 32)</code> 下，<code>threadIdx.x</code> 取值 <code>0..1023</code>。<code>threadIdx.x / 32</code> 恰好就是当前线程所属的 <strong>Warp 编号（0..31）</strong>！因此同一个 Warp 内的 32 个线程拥有<strong>完全相同的 <code>cRow</code></strong>，负责计算结果矩阵 $C$ 同一行中连续的 32 个元素。</td>
+</tr>
+<tr>
+<td style="text-align:left"><code>const int cCol = blockIdx.y * BLOCKSIZE + (threadIdx.x % BLOCKSIZE);</code></td>
+<td style="text-align:left"><code>threadIdx.x % 32</code> 恰好是线程在 Warp 内的 <strong>Lane 编号（0..31）</strong>。同 Warp 内相邻线程的 <code>cCol</code> 严格递增 1，从而保证 <code>B[i * N + cCol]</code> 与 <code>C[cRow * N + cCol]</code> 在行主序内存中 100% 连续对齐。</td>
+</tr>
+<tr>
+<td style="text-align:left"><code>if (cRow &lt; M &amp;&amp; cCol &lt; N)</code></td>
+<td style="text-align:left">边界守卫，处理 <strong>Tile Quantization（分块量化）</strong>——当矩阵维度 $M$ 或 $N$ 不是 <code>BLOCKSIZE</code> 的整数倍时，阻止边缘 Block 中的多余线程越界读写全局内存。</td>
+</tr>
+<tr>
+<td style="text-align:left"><code>tmp += A[cRow * K + i] * B[i * N + cCol];</code></td>
+<td style="text-align:left">内层点积累加循环：同 Warp 内 32 线程读取<strong>完全相同的 <code>A[cRow * K + i]</code></strong>（触发 L1 广播，且随 <code>i</code> 递增顺序命中同一缓存行），同时读取<strong>连续 32 个 <code>B[i * N + cCol]</code></strong>（触发 128B 合并加载事务）。</td>
+</tr>
+<tr>
+<td style="text-align:left"><code>C[cRow * N + cCol] = alpha * tmp + beta * C[cRow * N + cCol];</code></td>
+<td style="text-align:left">写回阶段同样受益于合并访存：读取旧 <code>C</code> 值与写回新 <code>C</code> 值各仅需 1 次 128B 合并事务（对比 Kernel 1 需拆分为 32 次跨行 32B 事务）。</td>
+</tr>
+</tbody>
+</table></div>
+</article>
+      <section class="endnotes-section" id="footnotes"><h2>本节注释</h2><ol><li id="fn-1">在 Volta 架构之前，同一个 Warp 中的所有线程总是共享同一条指令流。当遇到条件分支时，未进入该分支的线程会通过所谓的活跃掩码（active mask）被屏蔽。然而从 Volta 架构开始（引入独立线程调度 Independent Thread Scheduling），依赖这种“Warp 同步（warp-synchronous）”行为已不再安全，因为即便是在同一个 Warp 内部，来自不同分支的指令也可能交错执行。 <a class="fn-back" href="#fnref-1">↩ 返回正文</a></li><li id="fn-2">我习惯把 <code>threadId</code> 的三个维度 <code>(x, y, z)</code> 看作是“列主序（column-major）”排列的，因为第一维 <code>x</code> 才是在“Warp 空间”中连续变化的维度。我不知道其他人是否使用这个叫法，但这能让概念对我而言更加清晰。 <a class="fn-back" href="#fnref-2">↩ 返回正文</a></li><li id="fn-3">从这个角度看，在 GPU 上优化全局内存合并访存，与在 CPU 上优化缓存行（Cache Line）利用率有着诸多相似之处。 <a class="fn-back" href="#fnref-3">↩ 返回正文</a></li><li id="fn-4">这一点对我来说最初并不显而易见，但启用 GMEM 合并访存<strong>并不会改变编译生成的底层汇编代码</strong>（可对照 Godbolt 上的 SASS 输出验证）。访存合并是由 GPU 硬件在 Kernel <strong>运行时（runtime）</strong>动态完成的。仔细一想这完全合乎逻辑：合并访存需要地址对齐，而矩阵指针是作为函数参数在运行时传入的，编译器在编译期根本无法保证其对齐性。另外，从汇编中还可以看到，即便内层循环次数 <code>K</code> 在编译期未知，编译器依然对内层循环进行了部分循环展开（partial unrolling）——非常有意思！ <a class="fn-back" href="#fnref-4">↩ 返回正文</a></li></ol></section>
+      <nav class="chapter-pager" aria-label="章节导航">
+        <a class="pager-card prev" href="../k1-naive/"><span class="pager-dir">← 上一章 (Part 1)</span><span class="pager-title">K1：朴素实现与理论下界</span></a>
+        <a class="pager-card next" href="../k3-smem-blocking/"><span class="pager-dir">下一章 (Part 3) →</span><span class="pager-title">K3：共享内存分块缓存</span></a>
+      </nav>
+    </main>
+    <aside class="toc-sidebar" aria-label="本页目录"><div class="toc-title">本页目录</div><ul class="toc-list"><li class="toc-h2"><a href="#kernel-2全局内存合并访存global-memory-coalescing">Kernel 2：全局内存合并访存（Global Memory Coalescing）</a></li><li class="toc-h3"><a href="#回顾-kernel-1-的索引映射与非合并访存根因">回顾 Kernel 1 的索引映射与非合并访存根因</a></li><li class="toc-h3"><a href="#重排线程映射实现全局内存合并">重排线程映射实现全局内存合并</a></li><li class="toc-h3"><a href="#性能结果">性能结果</a></li><li class="toc-h2"><a href="#完整上游源码与逐行注解">完整上游源码与逐行注解</a></li><li class="toc-h3"><a href="#源文件srckernels2kernelglobalmemcoalescecuh">源文件：src/kernels/2_kernel_global_mem_coalesce.cuh</a></li><li class="toc-h3"><a href="#源码关键点逐行剖析">源码关键点逐行剖析</a></li></ul></aside>
+  </div>
+  <div class="lightbox" id="imgLightbox" hidden><img id="lightboxImg" src="" alt="" /></div>
+  <script src="../assets/app.js"></script>
+  
+</body>
+</html>

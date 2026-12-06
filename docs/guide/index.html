@@ -1,0 +1,454 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>SGEMM_CUDA：从零优化 CUDA 矩阵乘法至 cuBLAS 级别（中文双版本） · 交互精学版 · SGEMM_CUDA</title>
+  <meta name="description" content="Simon Boehm 原文精译 + 全部 12 个 CUDA Kernel 逐行剖析与交互性能实验室" />
+  <link rel="stylesheet" href="../assets/styles.css" />
+  <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/highlight.js@11.10.0/styles/github-dark.min.css" />
+  <script>
+    window.MathJax = {
+      tex: { inlineMath: [['$', '$'], ['\\(', '\\)']], displayMath: [['$$', '$$'], ['\\[', '\\]']], processEscapes: true, tags: 'ams' },
+      options: { skipHtmlTags: ['script', 'noscript', 'style', 'textarea', 'pre', 'code'] }
+    };
+  </script>
+  <script id="MathJax-script" async src="https://cdn.jsdelivr.net/npm/mathjax@3/es5/tex-mml-chtml.js"></script>
+</head>
+<body>
+  <div class="progress-bar" id="readProgress"></div>
+  <header class="site-header">
+    <div class="header-left">
+      <button type="button" class="menu-btn" id="menuToggle" aria-label="打开章节目录">☰</button>
+      <a class="brand" href="./index.html">SGEMM_CUDA<span>交互精学版</span></a>
+    </div>
+    <div class="header-right">
+      <nav class="version-switch" aria-label="切换阅读版本">
+        <a href="./index.html" class="active">交互精学版</a>
+        <a href="../index.html" class="">完整译文版</a>
+      </nav>
+      <a class="icon-btn" href="https://siboehm.com/articles/22/CUDA-MMM" target="_blank" rel="noopener">原著 Worklog ↗</a>
+      <a class="icon-btn" href="https://github.com/Seanium/sgemm-cuda-cn" target="_blank" rel="noopener" aria-label="GitHub 仓库" title="查看 GitHub 仓库">
+        <svg viewBox="0 0 16 16" width="16" height="16" fill="currentColor" aria-hidden="true"><path d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27.68 0 1.36.09 2 .27 1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.013 8.013 0 0016 8c0-4.42-3.58-8-8-8z"/></svg>
+      </a>
+      <button type="button" class="icon-btn" id="themeToggle">☾ 深色</button>
+    </div>
+  </header>
+  <div class="sidebar-backdrop" id="sidebarBackdrop" hidden></div>
+  <div class="page-shell">
+    <aside class="sidebar" id="sidebarNav" aria-label="全书章节导航"><div class="sidebar-group-title">基线与内存优化</div>
+<a class="nav-link active" href="./index.html"><span class="nav-part">P0</span><span>总览与基准测试全景</span></a>
+<a class="nav-link" href="./k1-naive/"><span class="nav-part">P1</span><span>K1：朴素实现与理论下界</span></a>
+<a class="nav-link" href="./k2-coalescing/"><span class="nav-part">P2</span><span>K2：Global Memory 合并</span></a>
+<a class="nav-link" href="./k3-smem-blocking/"><span class="nav-part">P3</span><span>K3：共享内存分块缓存</span></a>
+<div class="sidebar-group-title">分块与向量化</div>
+<a class="nav-link" href="./k4-1d-blocktiling/"><span class="nav-part">P4</span><span>K4：1D Blocktiling</span></a>
+<a class="nav-link" href="./k5-2d-blocktiling/"><span class="nav-part">P5</span><span>K5：2D Blocktiling</span></a>
+<a class="nav-link" href="./k6-vectorize/"><span class="nav-part">P6</span><span>K6：float4 向量化与转置</span></a>
+<div class="sidebar-group-title">进阶调优与前沿</div>
+<a class="nav-link" href="./k7-k8-bank-conflicts/"><span class="nav-part">P7</span><span>K7–K8：Bank Conflict 实测</span></a>
+<a class="nav-link" href="./k9-autotuning/"><span class="nav-part">P8</span><span>K9：模板化自动调优</span></a>
+<a class="nav-link" href="./k10-warptiling/"><span class="nav-part">P9</span><span>K10：Warptiling 三级分块</span></a>
+<a class="nav-link" href="./k11-k12-double-buffering/"><span class="nav-part">P10</span><span>K11–K12：双缓冲与前沿延伸</span></a></aside>
+    <main class="article-wrap">
+      <header class="chapter-header">
+        <div class="chapter-kicker">Part 0 · 交互精学版</div>
+        <h1 class="chapter-title">SGEMM_CUDA：从零优化 CUDA 矩阵乘法至 cuBLAS 级别（中文双版本）</h1>
+        <p class="chapter-subtitle">Simon Boehm 原文精译 + 全部 12 个 CUDA Kernel 逐行剖析与交互性能实验室</p>
+        <div class="chapter-meta">
+          <span>原著：<a href="https://github.com/siboehm/SGEMM_CUDA" target="_blank" rel="noopener">siboehm/SGEMM_CUDA ↗</a></span>
+          <span>·</span>
+          <a href="../index.html">切换至完整译文版 →</a>
+        </div>
+      </header>
+      <article class="prose"><p>从 <strong>309 GFLOP/s（1.3% cuBLAS）</strong> 到 <strong>21,779 GFLOP/s（93.7% cuBLAS）</strong>——Simon Boehm 在 NVIDIA RTX A6000 上用 12 个递增演化的 CUDA Kernel，完整揭示了现代 GPU 上 FP32 矩阵乘法（SGEMM：$C = \alpha A B + \beta C$）如何逐层击穿全局显存带宽墙、片上共享内存吞吐墙、指令发射延迟墙与寄存器分配瓶颈。本精学版以 GPU 微架构为第一视角，先给出全系列性能跃迁天梯与硬件基准，再彻底拆解基准测试框架（<code>sgemm.cu</code>、<code>cuBLAS_sgemm.cu</code>、<code>src/runner.cu</code>）背后的计时严谨性、列主序零拷贝恒等式与编译期分块约束。</p>
+<div data-widget="sgemm-ladder"></div>
+<h2 id="性能全景12-个-kernel-如何逐层逼近-cublas">性能全景：12 个 Kernel 如何逐层逼近 cuBLAS</h2>
+<figure class="book-figure"><img src="../assets/images/benchmark_results.png" alt="RTX A6000 4096×4096 FP32 SGEMM 12 个 Kernel 与 cuBLAS 性能对比" loading="lazy" /><figcaption>RTX A6000 4096×4096 FP32 SGEMM 12 个 Kernel 与 cuBLAS 性能对比</figcaption></figure>
+<p>在 $M = N = K = 4096$ 的 FP32 SGEMM 基准测试中，不同优化并非线性叠加，而是严格遵循<strong>“识别当前主导瓶颈 → 消除它 → 暴露下一层级硬件瓶颈”</strong>的迭代路径。下表将全部 12 个 Kernel 与 cuBLAS 按演进阶段归类，标出每一步被击穿的瓶颈与新暴露的瓶颈：</p>
+<div class="table-wrap"><table>
+<thead>
+<tr>
+<th style="text-align:left">阶段</th>
+<th style="text-align:left">Kernel</th>
+<th style="text-align:right">4096³ 算力 (GFLOP/s)</th>
+<th style="text-align:right">相对 cuBLAS</th>
+<th style="text-align:left">本步核心硬件动作</th>
+<th style="text-align:left">击穿的瓶颈 → 新暴露的瓶颈</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td style="text-align:left">基线</td>
+<td style="text-align:left"><strong>K1: Naive</strong></td>
+<td style="text-align:right"><code>309.0</code></td>
+<td style="text-align:right">1.3%</td>
+<td style="text-align:left">每线程算 1 个 $C_{ij}$，<code>threadIdx.x</code> 沿行跨步</td>
+<td style="text-align:left">基准线 → <strong>非合并 GMEM 访问</strong>（32× 有效带宽浪费）</td>
+</tr>
+<tr>
+<td style="text-align:left">访存合并</td>
+<td style="text-align:left"><strong>K2: GMEM Coalescing</strong></td>
+<td style="text-align:right"><code>1986.5</code></td>
+<td style="text-align:right">8.5%</td>
+<td style="text-align:left">交换 <code>x/y</code> 映射，令同 Warp 连续读 $B$ 行</td>
+<td style="text-align:left">非合并访存（+6.4×） → <strong>无数据复用的 GMEM 带宽墙</strong></td>
+</tr>
+<tr>
+<td style="text-align:left">片上缓存</td>
+<td style="text-align:left"><strong>K3: SMEM Caching</strong></td>
+<td style="text-align:right"><code>2980.3</code></td>
+<td style="text-align:right">12.8%</td>
+<td style="text-align:left">$32 \times 32$ 瓦片搬入 SMEM，块内复用 32×</td>
+<td style="text-align:left">GMEM 重复加载（+1.5×） → <strong>SMEM 指令吞吐 / MIO 队列阻塞</strong></td>
+</tr>
+<tr>
+<td style="text-align:left">寄存器复用</td>
+<td style="text-align:left"><strong>K4: 1D Blocktiling</strong></td>
+<td style="text-align:right"><code>8474.7</code></td>
+<td style="text-align:right">36.5%</td>
+<td style="text-align:left">每线程沿 $M$ 维算 <code>TM=8</code> 个输出，复用 $B_s$</td>
+<td style="text-align:left">$B_s$ 读压力降 8×（+2.8×） → <strong>$A_s$ 读压力与低算术强度</strong></td>
+</tr>
+<tr>
+<td style="text-align:left">外积最大化</td>
+<td style="text-align:left"><strong>K5: 2D Blocktiling</strong></td>
+<td style="text-align:right"><code>15971.7</code></td>
+<td style="text-align:right">68.7%</td>
+<td style="text-align:left">每线程算 <code>TM×TN=8×8</code> 外积块，双端寄存器复用</td>
+<td style="text-align:left">SMEM 读次数降 8×（+1.9×） → <strong>标量 32-bit 访存指令数过多</strong></td>
+</tr>
+<tr>
+<td style="text-align:left">向量化</td>
+<td style="text-align:left"><strong>K6: Vectorized Mem</strong></td>
+<td style="text-align:right"><code>18237.3</code></td>
+<td style="text-align:right">78.4%</td>
+<td style="text-align:left"><code>float4</code>（128-bit）访存 + $A_s$ 共享内存转置</td>
+<td style="text-align:left"><code>LDG.32/LDS.32</code> 指令发射墙 → <strong>固定超参与 Bank Conflict</strong></td>
+</tr>
+<tr>
+<td style="text-align:left">负优化对照</td>
+<td style="text-align:left"><strong>K7: Linearize</strong></td>
+<td style="text-align:right"><code>16213.4</code></td>
+<td style="text-align:right">69.7%</td>
+<td style="text-align:left">重排映射尝试消除 SMEM Bank Conflict</td>
+<td style="text-align:left">消除冲突，但<strong>破坏 <code>LDS.128</code> 与增加地址算术开销</strong>（反降）</td>
+</tr>
+<tr>
+<td style="text-align:left">负优化对照</td>
+<td style="text-align:left"><strong>K8: Extra-Col Offset</strong></td>
+<td style="text-align:right"><code>16459.2</code></td>
+<td style="text-align:right">70.8%</td>
+<td style="text-align:left">$B_s$ 增设 Padding 列错开 Bank 模 32</td>
+<td style="text-align:left">消除冲突，但<strong>打破 16B 对齐退化为标量加载</strong>（反降）</td>
+</tr>
+<tr>
+<td style="text-align:left">架构适配</td>
+<td style="text-align:left"><strong>K9: Autotuning</strong></td>
+<td style="text-align:right"><code>19721.0</code></td>
+<td style="text-align:right">84.8%</td>
+<td style="text-align:left">模板化 <code>BM/BN/BK/TM/TN</code> + 网格搜索</td>
+<td style="text-align:left">手拍超参次优（+8.1%） → <strong>缺乏 Warp 级局部性与寄存器调度</strong></td>
+</tr>
+<tr>
+<td style="text-align:left">三级分块</td>
+<td style="text-align:left"><strong>K10: Warptiling</strong></td>
+<td style="text-align:right"><code>21779.3</code></td>
+<td style="text-align:right">93.7%</td>
+<td style="text-align:left">Block → Warp → Thread 三级分块映射</td>
+<td style="text-align:left">Warp 级数据局部性与指令并行度逼近硬件极限</td>
+</tr>
+<tr>
+<td style="text-align:left">流水探索</td>
+<td style="text-align:left"><strong>K11 / K12: Double Buffering</strong></td>
+<td style="text-align:right"><code>17278.3</code>（K11）</td>
+<td style="text-align:right">74.3%</td>
+<td style="text-align:left">双 SMEM 缓冲区重叠 GMEM 加载与 FMA 计算</td>
+<td style="text-align:left">同步双缓冲翻倍 SMEM/寄存器占用导致 Occupancy 下滑（详见第 10 章）</td>
+</tr>
+<tr>
+<td style="text-align:left">闭源上限</td>
+<td style="text-align:left"><strong>K0: cuBLAS FP32</strong></td>
+<td style="text-align:right"><code>23249.6</code></td>
+<td style="text-align:right">100.0%</td>
+<td style="text-align:left">NVIDIA 汇编级调优（SASS 调度 + 预取流水）</td>
+<td style="text-align:left">全精度 FP32 CUDA Core 工程参考极限</td>
+</tr>
+</tbody>
+</table></div>
+<div class="callout"><p><strong>为什么 FP32 矩阵乘法理论上极度 Compute-Bound，朴素实现却卡死在 1.3%？</strong><br>
+矩阵乘法的计算量按 $O(N^3)$ 增长，而最小必需访存量仅按 $O(N^2)$ 增长。对 $4096^3$ FP32 SGEMM 而言，理论算术强度高达 <strong>512 FLOP/Byte</strong>，是 RTX A6000 Roofline 拐点（~40 FLOP/Byte）的 <strong>12 倍以上</strong>。但在 GPU 执行模型中，<strong>硬件不会自动替你实现 $O(N)$ 级别的数据复用</strong>——如果不在编程层面显式构建 <code>GMEM → L2 → SMEM → Register File</code> 四级存储层次并满足 Warp 合并与向量化约束，实际有效算术强度会暴跌至不足 <code>0.25 FLOP/Byte</code>，整张 GPU 98% 以上的周期都在空等显存事务返回。</p>
+</div>
+<hr>
+<h2 id="rtx-a6000ampere-ga102微架构约束与-roofline-推导">RTX A6000（Ampere GA102）微架构约束与 Roofline 推导</h2>
+<p>整个优化工作流建立在 <strong>NVIDIA RTX A6000（GA102，Compute Capability 8.6）</strong> 的物理边界之上。理解下表中的每一项硬件配额，尤其是 <strong>GA102（CC 8.6）与数据中心 A100（GA100，CC 8.0）之间的关键差异</strong>，才能理解 <code>src/runner.cu</code> 中为何两张卡需要截然不同的分块参数：</p>
+<div class="table-wrap"><table>
+<thead>
+<tr>
+<th style="text-align:left">微架构资源维度</th>
+<th style="text-align:left">RTX A6000（GA102, CC 8.6）</th>
+<th style="text-align:left">A100（GA100, CC 8.0）对照</th>
+<th style="text-align:left">对 SGEMM Kernel 设计的硬约束</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td style="text-align:left">SM 数量</td>
+<td style="text-align:left">84 SMs</td>
+<td style="text-align:left">108 SMs</td>
+<td style="text-align:left">$4096^2$ 配 $128 \times 128$ 瓦片共 $1024$ Blocks，在 84 SM 上约 12.2 波（Wave）</td>
+</tr>
+<tr>
+<td style="text-align:left">每 SM FP32 单元</td>
+<td style="text-align:left">128（4 Sub-partitions × 32）</td>
+<td style="text-align:left">64（4 Sub-partitions × 16）</td>
+<td style="text-align:left">GA102 单 SM 的 FP32 算力密度是 GA100 的 <strong>2 倍</strong></td>
+</tr>
+<tr>
+<td style="text-align:left">FP32 算力参考</td>
+<td style="text-align:left">30.0–30.9 TFLOP/s（Boost 38.7）</td>
+<td style="text-align:left">19.5 TFLOP/s</td>
+<td style="text-align:left">决定纯计算下界与 Roofline 水平顶线</td>
+</tr>
+<tr>
+<td style="text-align:left">全局显存带宽</td>
+<td style="text-align:left">768 GB/s（GDDR6, 384-bit）</td>
+<td style="text-align:left">1,555–2,039 GB/s（HBM2e）</td>
+<td style="text-align:left"><strong>A6000 的算力/带宽比是 A100 的 ~4 倍</strong>，因此 A6000 更渴求大瓦片高算术强度</td>
+</tr>
+<tr>
+<td style="text-align:left">每 SM 寄存器堆</td>
+<td style="text-align:left">65,536 × 32-bit（256 KB）</td>
+<td style="text-align:left">65,536 × 32-bit（256 KB）</td>
+<td style="text-align:left">单线程上限 255 寄存器；若每线程用 128 寄存器，每 SM 最多驻留 512 线程</td>
+</tr>
+<tr>
+<td style="text-align:left">每 SM 共享内存上限</td>
+<td style="text-align:left">100 KB（128 KB 统一 L1/SMEM）</td>
+<td style="text-align:left">164 KB（192 KB 统一 L1/SMEM）</td>
+<td style="text-align:left">制约双缓冲（K11/K12）时的并发 Block 数</td>
+</tr>
+<tr>
+<td style="text-align:left">每 SM 最大线程数</td>
+<td style="text-align:left"><strong>1,536 线程（48 Warps）</strong></td>
+<td style="text-align:left"><strong>2,048 线程（64 Warps）</strong></td>
+<td style="text-align:left">决定每 SM 理论最大 Occupancy 基准分母</td>
+</tr>
+<tr>
+<td style="text-align:left">每 SM 最大 Block 数</td>
+<td style="text-align:left">16 Blocks</td>
+<td style="text-align:left">32 Blocks</td>
+<td style="text-align:left">防止过小 Block 无法填满 SM</td>
+</tr>
+<tr>
+<td style="text-align:left">Roofline 拐点（FP32）</td>
+<td style="text-align:left"><strong>~39.1–40.2 FLOP/Byte</strong></td>
+<td style="text-align:left"><strong>~10–12.5 FLOP/Byte</strong></td>
+<td style="text-align:left">算术强度低于拐点必受 GMEM 带宽限制（Memory-Bound）</td>
+</tr>
+</tbody>
+</table></div>
+<details class="problem-details"><summary>完整推导：4096 × 4096 FP32 SGEMM 的 Roofline 拐点与理论时间下界</summary><div class="details-body"><p>对于矩阵乘法 $C = \alpha A B + \beta C$，设 $M = N = K = 4096$，数据类型为 FP32（4 Bytes/元素）：</p>
+<ol>
+<li>
+<p><strong>总浮点运算量（FLOPs）</strong>：</p>
+<ul>
+<li>每个输出元素 $C_{ij}$ 需执行 $K$ 次乘加（FMA，每次计 2 FLOPs），外加 $\alpha \cdot \text{acc} + \beta \cdot C_{ij}$ 约 2–3 FLOPs：
+\[\text{FLOPs}_{\text{exact}} = 2MNK + 2MN \approx 2 \times 4096^3 = 137.439 \times 10^9\text{ FLOP} \approx 137.4\text{ GFLOP}\]
+（注意 <code>sgemm.cu</code> 第 241 行采用行业标准近似 <code>2 * m * n * k</code>，与精确值相差仅 $2MN / (2MNK) = 1/K = 0.024\%$。）</li>
+</ul>
+</li>
+<li>
+<p><strong>理论最小全局显存传输量（假设片上缓存无限大、每个元素仅搬运一次）</strong>：</p>
+<ul>
+<li>读入 $A$（$MK$）、读入 $B$（$KN$）、读入原始 $C$（当 $\beta \neq 0$ 时为 $MN$）、写回结果 $C$（$MN$）：
+\[\text{Bytes}_{\min} = 4 \times (MK + KN + 2MN) = 4 \times 4 \times 4096^2 = 268{,}435{,}456\text{ B} \approx 268.4\text{ MB}\]</li>
+</ul>
+</li>
+<li>
+<p><strong>问题固有的最大理论算术强度（Arithmetic Intensity）</strong>：
+\[I_{\text{problem}} = \frac{2MNK}{4(MK + KN + 2MN)} = \frac{N}{8} = \frac{4096}{8} = 512\text{ FLOP/Byte}\]</p>
+</li>
+<li>
+<p><strong>RTX A6000 硬件 Roofline 拐点（Ridge Point）与理想时间下界</strong>：</p>
+<ul>
+<li>按原文引用的 30 TFLOP/s 持续算力与 768 GB/s 带宽计算：
+\[I_{\text{ridge}} = \frac{30 \times 10^{12}\text{ FLOP/s}}{768 \times 10^9\text{ B/s}} = 39.06\text{ FLOP/Byte}\]</li>
+<li>纯计算最短耗时：$T_{\text{compute}} = \frac{137.44\text{ GFLOP}}{30{,}000\text{ GFLOP/s}} \approx 4.58\text{ ms}$</li>
+<li>纯访存最短耗时：$T_{\text{memory}} = \frac{268.4\text{ MB}}{768\text{ GB/s}} \approx 0.35\text{ ms}$</li>
+<li>实测对照：cuBLAS 在该矩阵上跑出 <code>23,249.6 GFLOP/s</code>，耗时约 <strong>$5.91\text{ ms}$</strong>，整卡读入约 500 MB GMEM（复用效率已接近理论极限，性能受限于指令级流水与功耗频率墙）；而 K1 Naive 仅 <code>309 GFLOP/s</code>，耗时高达 <strong>$445\text{ ms}$</strong>！</li>
+</ul>
+</li>
+</ol>
+</div></details>
+<hr>
+<h2 id="基准测试框架深度剖析sgemmcucublassgemmcu-与-srcrunnercu">基准测试框架深度剖析：<code>sgemm.cu</code>、<code>cuBLAS_sgemm.cu</code> 与 <code>src/runner.cu</code></h2>
+<p>在写第一行 Kernel 之前，基准测试框架本身的设计质量直接决定我们能否测出真实硬件性能、避免伪优化与隐藏 Bug。以下从三个硬件工程维度拆解仓库的测试底座。</p>
+<h3 id="1-row-major-与-column-major-的零拷贝恒等式cublassgemmcu-amp-runcublasfp32">1. Row-Major 与 Column-Major 的零拷贝恒等式（<code>cuBLAS_sgemm.cu</code> &amp; <code>runCublasFP32</code>）</h3>
+<p>C/C++ 与本项目所有手写 Kernel 均采用<strong>行主序（Row-Major）</strong>布局，而 <code>cublasSgemm</code> / <code>cublasGemmEx</code> 默认采用 Fortran 风格的<strong>列主序（Column-Major）</strong>布局。如果每次调用 cuBLAS 前都显式转置矩阵，既破坏对比公平性又平白浪费显存带宽。</p>
+<p><code>src/runner.cu</code> 的 <code>runCublasFP32</code> 与独立测试 <code>cuBLAS_sgemm.cu</code> 采用了经典的<strong>操作数交换恒等式</strong>：</p>
+<pre><code class="hljs language-cpp"><span class="hljs-comment">// src/runner.cu (Lines 508-516)</span>
+<span class="hljs-function"><span class="hljs-type">void</span> <span class="hljs-title">runCublasFP32</span><span class="hljs-params">(cublasHandle_t handle, <span class="hljs-type">int</span> M, <span class="hljs-type">int</span> N, <span class="hljs-type">int</span> K, <span class="hljs-type">float</span> alpha,
+                   <span class="hljs-type">float</span> *A, <span class="hljs-type">float</span> *B, <span class="hljs-type">float</span> beta, <span class="hljs-type">float</span> *C)</span> </span>{
+  <span class="hljs-comment">// 行主序 A(M×K) 在列主序眼中即 A^T(K×M, ld=K)</span>
+  <span class="hljs-comment">// 行主序 B(K×N) 在列主序眼中即 B^T(N×K, ld=N)</span>
+  <span class="hljs-comment">// 计算 C^T = α * B^T * A^T + β * C^T，落盘后按行主序解读恰好为 C = α * A * B + β * C</span>
+  <span class="hljs-built_in">cublasGemmEx</span>(handle, CUBLAS_OP_N, CUBLAS_OP_N, N, M, K, &amp;alpha, B, CUDA_R_32F,
+               N, A, CUDA_R_32F, K, &amp;beta, C, CUDA_R_32F, N, CUBLAS_COMPUTE_32F,
+               CUBLAS_GEMM_DEFAULT_TENSOR_OP);
+}
+</code></pre>
+<details class="problem-details"><summary>严密索引证明：为何交换 (B, A) 参数顺序无需任何物理转置？</summary><div class="details-body"><p>设行主序存储的矩阵 $A \in \mathbb{R}^{M \times K}$ 在线性内存数组 <code>ptrA</code> 中的偏移规则为：
+\[\text{ptrA}[r \cdot K + c] = A_{r, c}, \quad 0 \le r < M,\; 0 \le c < K\]</p>
+<p>当 cuBLAS 以列主序、Leading Dimension $= K$ 解读同一块内存 <code>ptrA</code> 时，它看到的矩阵 $\tilde{A} \in \mathbb{R}^{K \times M}$ 满足：
+\[\tilde{A}_{c, r} = \text{ptrA}[c + r \cdot K] = A_{r, c} \implies \tilde{A} = A^T\]</p>
+<p>同理，对于行主序的 $B \in \mathbb{R}^{K \times N}$（<code>ld = N</code>）和 $C \in \mathbb{R}^{M \times N}$（<code>ld = N</code>），列主序视角下分别看到：
+\[\tilde{B} = B^T \in \mathbb{R}^{N \times K}, \qquad \tilde{C} = C^T \in \mathbb{R}^{N \times M}\]</p>
+<p>因此调用 <code>cublasGemmEx(..., m_col=N, n_col=M, k_col=K, ..., B, ld=N, A, ld=K, ..., C, ld=N)</code> 执行的数学运算是：
+\[\tilde{C}_{\text{new}} = \alpha \tilde{B} \tilde{A} + \beta \tilde{C} = \alpha B^T A^T + \beta C^T = (\alpha A B + \beta C)^T\]</p>
+<p>由于 $\tilde{C}_{\text{new}}$ 以列主序写入 <code>ptrC</code>，C++ 代码再按行主序读取 <code>ptrC</code> 时再次等价转置一次，恰好得到：
+\[C_{\text{new}} = \left((\alpha A B + \beta C)^T\right)^T = \alpha A B + \beta C\]</p>
+<p><strong>额外注意计算模式标志</strong>：<code>runCublasFP32</code> 显式传入 <code>CUBLAS_COMPUTE_32F</code>（而非 <code>FAST_TF32</code> 或 <code>FAST_16BF</code>），即使算法标志位写了 <code>CUBLAS_GEMM_DEFAULT_TENSOR_OP</code>，在 <code>CUBLAS_COMPUTE_32F</code> 约束下 cuBLAS 仍严格执行全精度 IEEE-754 FP32 FFMA（使用 FP32 CUDA Core 而非 Tensor Core），从而与手写 FP32 Kernel 保持绝对公平的算力基线。</p>
+</div></details>
+<hr>
+<h3 id="2-gpu-精确计时预热与数值验证陷阱sgemmcu">2. GPU 精确计时、预热与数值验证陷阱（<code>sgemm.cu</code>）</h3>
+<p>GPU Kernel 启动是<strong>异步（Asynchronous）</strong>的，用 CPU <code>gettimeofday</code> 包裹 <code>kernel&lt;&lt;&lt;...&gt;&gt;&gt;()</code> 而不做同步只会测出微秒级的 API 入队时间。<code>sgemm.cu</code> 构建了一套工业级最小测试闭环：</p>
+<div class="table-wrap"><table>
+<thead>
+<tr>
+<th style="text-align:left">机制</th>
+<th style="text-align:left"><code>sgemm.cu</code> 中的实现方式</th>
+<th style="text-align:left">解决的工程隐患</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td style="text-align:left"><strong>GPU 流内事件计时</strong></td>
+<td style="text-align:left"><code>cudaEventRecord(beg)</code> → 50 次循环 → <code>cudaEventRecord(end)</code> → <code>cudaEventSynchronize(end)</code></td>
+<td style="text-align:left">在 GPU 命令队列硬件时间戳层计时，剔除 Host 侧调度与驱动延迟噪声</td>
+</tr>
+<tr>
+<td style="text-align:left"><strong>预热兼正确性校验</strong></td>
+<td style="text-align:left">计时前先跑 1 次 cuBLAS + 1 次目标 Kernel，调用 <code>verify_matrix(C_ref, C, m*n)</code>（容差 <code>0.01</code>）</td>
+<td style="text-align:left">既避免首次启动冷缓存/JIT 加载污染计时，又在第一时间拦截越界、同步缺失或索引错误</td>
+</tr>
+<tr>
+<td style="text-align:left"><strong>非零非一标量系数</strong></td>
+<td style="text-align:left"><code>alpha = 0.5f, beta = 3.0f</code></td>
+<td style="text-align:left">避免 <code>alpha=1, beta=0</code> 掩盖写回阶段遗漏 <code>beta * C[...]</code> 或标量缩放错误</td>
+</tr>
+<tr>
+<td style="text-align:left"><strong>免重置 50 次连跑</strong></td>
+<td style="text-align:left">循环内连续更新 <code>dC</code>，测完当前 <code>size</code> 后再以 <code>cudaMemcpyDeviceToDevice</code> 恢复 <code>dC = dC_ref</code></td>
+<td style="text-align:left">消除 50 次显存清零开销；50 轮后最大幅值约 $3^{50} \approx 7.2 \times 10^{23} \ll 3.4 \times 10^{38}$（无 FP32 溢出风险）</td>
+</tr>
+<tr>
+<td style="text-align:left"><strong>小矩阵失败转储</strong></td>
+<td style="text-align:left">校验失败且 $m \le 128$ 时，将 $A, B, C, C_{\text{ref}}$ 写入 <code>matrixValidationFailure.txt</code></td>
+<td style="text-align:left">方便肉眼定位某一行/列或某个 Tile 边界的索引偏差</td>
+</tr>
+</tbody>
+</table></div>
+<blockquote>
+<p><strong>上游代码巡检注记</strong>：在独立小示例 <code>cuBLAS_sgemm.cu</code> 第 335 行打印 $m \times k$ 矩阵 $A$ 时，源码写作 <code>a[i * m + j]</code>（应为 <code>a[i * k + j]</code>）；这仅影响该独立示例的终端打印，主基准框架 <code>sgemm.cu</code> 与 <code>src/runner.cu</code> 无此问题。</p>
+</blockquote>
+<hr>
+<h3 id="3-srcrunnercu-的启动几何演进与编译期量化守卫">3. <code>src/runner.cu</code> 的启动几何演进与编译期量化守卫</h3>
+<p>横向对比 <code>src/runner.cu</code> 中全部 12 个 Kernel 的 Launch Configuration，可以直接看到 CUDA SGEMM 线程映射思想的完整演进：</p>
+<div class="table-wrap"><table>
+<thead>
+<tr>
+<th style="text-align:left">Kernel 组</th>
+<th style="text-align:left"><code>blockDim</code>（每 Block 线程数）</th>
+<th style="text-align:left"><code>gridDim</code> 轴序</th>
+<th style="text-align:left">关键配置演进与设计意图</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td style="text-align:left"><strong>K1</strong></td>
+<td style="text-align:left"><code>(32, 32)</code> = 1024</td>
+<td style="text-align:left"><code>(M/32, N/32)</code></td>
+<td style="text-align:left">二维 Block；<code>threadIdx.x</code> 错绑到行导致非合并访存</td>
+</tr>
+<tr>
+<td style="text-align:left"><strong>K2–K3</strong></td>
+<td style="text-align:left"><code>1024</code>（一维）</td>
+<td style="text-align:left"><code>(M/32, N/32)</code></td>
+<td style="text-align:left">展平为一维线程号便于精确掌控 Warp 内行/列切分；K3 调用 <code>cudaFuncSetAttribute</code> 请求最大 SMEM 切分（<code>cudaSharedmemCarveoutMaxShared</code>）</td>
+</tr>
+<tr>
+<td style="text-align:left"><strong>K4</strong></td>
+<td style="text-align:left"><code>(64×64)/8 = 512</code></td>
+<td style="text-align:left"><strong><code>(N/BN, M/BM)</code></strong></td>
+<td style="text-align:left"><code>gridDim.x</code> 改为沿 $N$ 维分布，提升行主序写回与 L2 局部性；每线程负责 8 个输出</td>
+</tr>
+<tr>
+<td style="text-align:left"><strong>K5–K8</strong></td>
+<td style="text-align:left"><code>(128×128)/(8×8) = 256</code></td>
+<td style="text-align:left"><code>(N/BN, M/BM)</code></td>
+<td style="text-align:left">每线程负责 64 个输出；当 $M < 128$ 或 $N < 128$ 时动态回退到 <code>BM=BN=64</code> 规避无边界检查的越界</td>
+</tr>
+<tr>
+<td style="text-align:left"><strong>K9</strong></td>
+<td style="text-align:left"><code>256</code>（<code>K9_NUM_THREADS</code>）</td>
+<td style="text-align:left"><code>(N/128, M/128)</code></td>
+<td style="text-align:left"><code>BK</code> 从 8 扩至 16 提升单轮计算/同步比；引入 6 条 <code>static_assert</code> 消除 Tile 量化与非对齐向量加载</td>
+</tr>
+<tr>
+<td style="text-align:left"><strong>K10</strong></td>
+<td style="text-align:left"><strong><code>128</code></strong>（4 Warps）</td>
+<td style="text-align:left"><code>(N/128, M/128)</code></td>
+<td style="text-align:left">降为 128 线程、每 Warp 负责 <code>WM×WN = 64×64</code>，换取充裕的每线程寄存器额度（最高支持多子瓦片迭代）</td>
+</tr>
+<tr>
+<td style="text-align:left"><strong>K11</strong></td>
+<td style="text-align:left"><code>256</code>（128 搬运 + 128 计算）</td>
+<td style="text-align:left"><code>(N/256, M/128)</code></td>
+<td style="text-align:left">线程块按职责对半拆分（Warp Specialization 雏形），所有加载约束改以 <code>NUM_THREADS / 2</code> 校验</td>
+</tr>
+<tr>
+<td style="text-align:left"><strong>K12</strong></td>
+<td style="text-align:left"><code>128</code>（4 Warps）</td>
+<td style="text-align:left"><code>(N/128, M/128)</code></td>
+<td style="text-align:left">沿用 K10 最优 Warptiling 几何参数叠加双缓冲探索</td>
+</tr>
+</tbody>
+</table></div>
+<details class="problem-details"><summary>源码深读：K9–K12 中 9 条 static_assert 的硬件对齐含义</summary><div class="details-body"><p>在 <code>runSgemmWarptiling</code>（K10）及 K9/K11/K12 中，<code>src/runner.cu</code> 在编译期强制校验了以下三类不变量——每一条都对应一条具体的硬件对齐或零分支条件：</p>
+<ol>
+<li><strong>Block → Warp 整除划界</strong>（保证没有半个 Warp 跨出 Block 边界）：
+\[\text{BN} \bmod \text{WN} = 0,\quad \text{BM} \bmod \text{WM} = 0,\quad \frac{\text{BN}}{\text{WN}} \cdot \frac{\text{BM}}{\text{WM}} = \frac{\text{NUM\_THREADS}}{32}\]</li>
+<li><strong>Warp → Warp-Subtile → Thread 整除划界</strong>（每 Warp 32 线程经 <code>WMITER × WNITER</code> 次迭代无重叠铺满 <code>WM × WN</code>）：
+\[\text{WMITER} = \frac{\text{WM} \cdot \text{WN}}{32 \cdot \text{TM} \cdot \text{TN} \cdot \text{WNITER}} \in \mathbb{Z}^+,\quad \text{WM} \bmod \text{WMITER} = 0,\quad \text{WN} \bmod \text{WNITER} = 0\]</li>
+<li><strong>128-bit (<code>float4</code>) 向量化 GMEM → SMEM 搬运无尾行碎片</strong>：
+<ul>
+<li>每个线程单条 <code>LDG.E.128</code> 加载 4 个 <code>float</code>（16 Bytes），全 Block 一轮搬运 <code>NUM_THREADS × 4</code> 个 <code>float</code>：
+\[(\text{NUM\_THREADS} \times 4) \bmod \text{BK} = 0,\qquad (\text{NUM\_THREADS} \times 4) \bmod \text{BN} = 0\]
+\[(\text{BM} \cdot \text{BK}) \bmod (4 \cdot \text{NUM\_THREADS}) = 0,\qquad (\text{BN} \cdot \text{BK}) \bmod (4 \cdot \text{NUM\_THREADS}) = 0\]
+一旦满足这些整除关系，搬运循环内部彻底消灭 <code>if (row &lt; BM)</code> 之类的尾行判断分支，编译器得以直接发射紧凑无分支的 <code>LDG.E.128</code> 与 <code>STS</code> 指令序列。</li>
+</ul>
+</li>
+</ol>
+</div></details>
+<hr>
+<h2 id="本站阅读路线建议">本站阅读路线建议</h2>
+<ul>
+<li><strong>追求直观硬件洞察</strong>：直接留在当前 <strong>交互精学版</strong>，按 <code>Part 1 (K1)</code> → <code>Part 10 (K11–K12)</code> 顺序推进，每章配齐微架构推导、Roofline / Bank Conflict / Warp 映射交互实验与源码 diff 拆解。</li>
+<li><strong>需要核对原著表述或查阅完整可编译源码</strong>：随时点击右上角 <strong>完整译文版</strong>，无缝切换至对应章节的 Simon Boehm 原文逐段精译与完整上游 <code>.cuh</code> 源码清单。</li>
+</ul>
+<p>接下来，让我们进入 <strong>Part 1：Kernel 1（Naive）</strong>，从最直观的 15 行 CUDA 矩阵乘法出发，亲眼看看为什么它只跑出了理论峰值的 1%。</p>
+</article>
+      
+      <nav class="chapter-pager" aria-label="章节导航">
+        <div></div>
+        <a class="pager-card next" href="./k1-naive/"><span class="pager-dir">下一章 (Part 1) →</span><span class="pager-title">K1：朴素实现与理论下界</span></a>
+      </nav>
+    </main>
+    <aside class="toc-sidebar" aria-label="本页目录"><div class="toc-title">本页目录</div><ul class="toc-list"><li class="toc-h2"><a href="#性能全景12-个-kernel-如何逐层逼近-cublas">性能全景：12 个 Kernel 如何逐层逼近 cuBLAS</a></li><li class="toc-h2"><a href="#rtx-a6000ampere-ga102微架构约束与-roofline-推导">RTX A6000（Ampere GA102）微架构约束与 Roofline 推导</a></li><li class="toc-h2"><a href="#基准测试框架深度剖析sgemmcucublassgemmcu-与-srcrunnercu">基准测试框架深度剖析：sgemm.cu、cuBLAS_sgemm.cu 与 src/runner.cu</a></li><li class="toc-h3"><a href="#1-row-major-与-column-major-的零拷贝恒等式cublassgemmcu-amp-runcublasfp32">1. Row-Major 与 Column-Major 的零拷贝恒等式（cuBLAS_sgemm.cu &amp;amp; runCublasFP32）</a></li><li class="toc-h3"><a href="#2-gpu-精确计时预热与数值验证陷阱sgemmcu">2. GPU 精确计时、预热与数值验证陷阱（sgemm.cu）</a></li><li class="toc-h3"><a href="#3-srcrunnercu-的启动几何演进与编译期量化守卫">3. src/runner.cu 的启动几何演进与编译期量化守卫</a></li><li class="toc-h2"><a href="#本站阅读路线建议">本站阅读路线建议</a></li></ul></aside>
+  </div>
+  <div class="lightbox" id="imgLightbox" hidden><img id="lightboxImg" src="" alt="" /></div>
+  <script src="../assets/app.js"></script>
+  <script src="../assets/widgets.js"></script>
+</body>
+</html>

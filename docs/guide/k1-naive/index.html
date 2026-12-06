@@ -1,0 +1,403 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Kernel 1：朴素 CUDA SGEMM、A6000 Roofline 下界与访存剖析 · 交互精学版 · SGEMM_CUDA</title>
+  <meta name="description" content="309 GFLOP/s（1.3% cuBLAS）：线程层次映射、非合并访存与 4.5 ms 理论极限推导" />
+  <link rel="stylesheet" href="../../assets/styles.css" />
+  <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/highlight.js@11.10.0/styles/github-dark.min.css" />
+  <script>
+    window.MathJax = {
+      tex: { inlineMath: [['$', '$'], ['\\(', '\\)']], displayMath: [['$$', '$$'], ['\\[', '\\]']], processEscapes: true, tags: 'ams' },
+      options: { skipHtmlTags: ['script', 'noscript', 'style', 'textarea', 'pre', 'code'] }
+    };
+  </script>
+  <script id="MathJax-script" async src="https://cdn.jsdelivr.net/npm/mathjax@3/es5/tex-mml-chtml.js"></script>
+</head>
+<body>
+  <div class="progress-bar" id="readProgress"></div>
+  <header class="site-header">
+    <div class="header-left">
+      <button type="button" class="menu-btn" id="menuToggle" aria-label="打开章节目录">☰</button>
+      <a class="brand" href="../index.html">SGEMM_CUDA<span>交互精学版</span></a>
+    </div>
+    <div class="header-right">
+      <nav class="version-switch" aria-label="切换阅读版本">
+        <a href="./" class="active">交互精学版</a>
+        <a href="../../k1-naive/" class="">完整译文版</a>
+      </nav>
+      <a class="icon-btn" href="https://siboehm.com/articles/22/CUDA-MMM" target="_blank" rel="noopener">原著 Worklog ↗</a>
+      <a class="icon-btn" href="https://github.com/Seanium/sgemm-cuda-cn" target="_blank" rel="noopener" aria-label="GitHub 仓库" title="查看 GitHub 仓库">
+        <svg viewBox="0 0 16 16" width="16" height="16" fill="currentColor" aria-hidden="true"><path d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27.68 0 1.36.09 2 .27 1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.013 8.013 0 0016 8c0-4.42-3.58-8-8-8z"/></svg>
+      </a>
+      <button type="button" class="icon-btn" id="themeToggle">☾ 深色</button>
+    </div>
+  </header>
+  <div class="sidebar-backdrop" id="sidebarBackdrop" hidden></div>
+  <div class="page-shell">
+    <aside class="sidebar" id="sidebarNav" aria-label="全书章节导航"><div class="sidebar-group-title">基线与内存优化</div>
+<a class="nav-link" href="../index.html"><span class="nav-part">P0</span><span>总览与基准测试全景</span></a>
+<a class="nav-link active" href="../k1-naive/"><span class="nav-part">P1</span><span>K1：朴素实现与理论下界</span></a>
+<a class="nav-link" href="../k2-coalescing/"><span class="nav-part">P2</span><span>K2：Global Memory 合并</span></a>
+<a class="nav-link" href="../k3-smem-blocking/"><span class="nav-part">P3</span><span>K3：共享内存分块缓存</span></a>
+<div class="sidebar-group-title">分块与向量化</div>
+<a class="nav-link" href="../k4-1d-blocktiling/"><span class="nav-part">P4</span><span>K4：1D Blocktiling</span></a>
+<a class="nav-link" href="../k5-2d-blocktiling/"><span class="nav-part">P5</span><span>K5：2D Blocktiling</span></a>
+<a class="nav-link" href="../k6-vectorize/"><span class="nav-part">P6</span><span>K6：float4 向量化与转置</span></a>
+<div class="sidebar-group-title">进阶调优与前沿</div>
+<a class="nav-link" href="../k7-k8-bank-conflicts/"><span class="nav-part">P7</span><span>K7–K8：Bank Conflict 实测</span></a>
+<a class="nav-link" href="../k9-autotuning/"><span class="nav-part">P8</span><span>K9：模板化自动调优</span></a>
+<a class="nav-link" href="../k10-warptiling/"><span class="nav-part">P9</span><span>K10：Warptiling 三级分块</span></a>
+<a class="nav-link" href="../k11-k12-double-buffering/"><span class="nav-part">P10</span><span>K11–K12：双缓冲与前沿延伸</span></a></aside>
+    <main class="article-wrap">
+      <header class="chapter-header">
+        <div class="chapter-kicker">Part 1 · 交互精学版</div>
+        <h1 class="chapter-title">Kernel 1：朴素 CUDA SGEMM、A6000 Roofline 下界与访存剖析</h1>
+        <p class="chapter-subtitle">309 GFLOP/s（1.3% cuBLAS）：线程层次映射、非合并访存与 4.5 ms 理论极限推导</p>
+        <div class="chapter-meta">
+          <span>原著：<a href="https://github.com/siboehm/SGEMM_CUDA" target="_blank" rel="noopener">siboehm/SGEMM_CUDA ↗</a></span>
+          <span>·</span>
+          <a href="../../k1-naive/">切换至完整译文版 →</a>
+        </div>
+      </header>
+      <article class="prose"><p>Kernel 1 是整个 SGEMM 优化旅程的零号基准：它在 RTX A6000（$4096 \times 4096 \times 4096$ FP32）上仅跑出 <strong>309.0 GFLOP/s</strong>，不到 cuBLAS（<strong>23,249.6 GFLOP/s</strong>）的 <strong>1.3%</strong>，单次运行耗时约 <strong>0.5 秒</strong>。本章从 GPU 硬件执行层次、Roofline 理论极限建模，以及 Warp 级 32-Byte Sector 访存机制三个维度，完整拆解“为什么一个看似正确的朴素矩阵乘法会慢上 75 倍”。</p>
+<div class="callout"><p><strong>本章核心工程指标（RTX A6000 · GA102）</strong></p>
+<ul>
+<li><strong>基准实测</strong>：Kernel 1 约 <strong>309.0 GFLOP/s</strong>（<strong>1.3% cuBLAS</strong>），耗时约 <strong>0.5 s</strong>；cuBLAS 实测 <strong>23,249.6 GFLOP/s</strong>，耗时约 <strong>5.9 ms</strong>。</li>
+<li><strong>理论下界</strong>：按 RTX A6000 标称 <strong>30 TFLOP/s</strong> FP32 算力与 <strong>768 GB/s</strong> 显存带宽，$4092^2$ SGEMM 纯计算下界约 <strong>4.5 ms</strong>，纯访存下界仅 <strong>0.34 ms</strong>——高度优化的 FP32 SGEMM 本质是 <strong>Compute-Bound（算力受限）</strong>。</li>
+<li><strong>性能崩塌双根因</strong>：① 零片上缓存复用导致总流量膨胀至 <strong>548 GB</strong>（理论下限的 <strong>2,045×</strong>），单线程算术强度仅 <strong>0.25 FLOP/B</strong>；② <code>x</code> 绑定到 <code>threadIdx.x</code> 导致同一 Warp 读取矩阵 $A$ 时跨步 <strong>16 KB</strong>，触发严重<strong>非合并访存（Non-Coalesced Access）</strong>与 8× 带宽放大。</li>
+</ul>
+</div>
+<h2 id="1-cuda-线程层次与-ga102-物理微架构映射">1. CUDA 线程层次与 GA102 物理微架构映射</h2>
+<p>CUDA 向程序员暴露的是 <strong>Grid → Thread Block（CTA）→ Thread</strong> 的逻辑三级结构，但 GPU 硬件调度器并不是以单个线程、也不是以整个 Block 为原子单位来发射指令的。理解“逻辑编程模型”与“物理执行单元”之间的断层，是所有 CUDA 性能优化的起点。</p>
+<figure class="book-figure"><img src="../../assets/images/CUDA_thread_hierarchy.png" alt="CUDA 线程层次结构：Grid、Block 与 Thread 三级逻辑组织" loading="lazy" /><figcaption>CUDA 线程层次结构：Grid、Block 与 Thread 三级逻辑组织</figcaption></figure>
+<h3 id="逻辑索引如何折叠为物理-warp">逻辑索引如何折叠为物理 Warp</h3>
+<p>在 Kernel 1 中，我们以二维形态启动每个 Block：<code>dim3 blockDim(32, 32, 1)</code>，共 1024 个线程。当该 Block 被调度到某个 <strong>SM（Streaming Multiprocessor，流多处理器）</strong> 上执行时，硬件会先按 <strong><code>x</code> 最快变化、<code>y</code> 次之、<code>z</code> 最慢</strong> 的规则将三维坐标线性化为 1D 线程号：</p>
+<p>\[\text{tid} = \text{threadIdx.z} \cdot (\text{blockDim.y} \cdot \text{blockDim.x}) + \text{threadIdx.y} \cdot \text{blockDim.x} + \text{threadIdx.x}\]</p>
+<p>随后，硬件每连续 32 个线性线程打包为一个 <strong>Warp（线程束）</strong>：</p>
+<ul>
+<li><strong>Warp 0</strong>：<code>threadIdx.y == 0</code>，<code>threadIdx.x = 0, 1, ..., 31</code></li>
+<li><strong>Warp 1</strong>：<code>threadIdx.y == 1</code>，<code>threadIdx.x = 0, 1, ..., 31</code></li>
+<li>……</li>
+<li><strong>Warp 31</strong>：<code>threadIdx.y == 31</code>，<code>threadIdx.x = 0, 1, ..., 31</code></li>
+</ul>
+<p>Warp 才是 SM 上 <strong>SIMT（Single Instruction, Multiple Threads）</strong> 发射、寄存器读取与全局内存事务合并的真实基本单元。这正是原著强调“把同一 Block 里的所有线程视作完全等价对性能而言不是好主意”的硬件原因：<strong>同一个 Warp 内的 32 个线程在时钟周期上步调一致，它们的内存地址距离决定了全局内存带宽的生死。</strong></p>
+<h3 id="本系列基准测试硬件nvidia-rtx-a6000ga102关键微架构参数">本系列基准测试硬件：NVIDIA RTX A6000（GA102）关键微架构参数</h3>
+<p>后续所有章节的 Roofline 分析、Occupancy（占用率）计算与寄存器边界推导，均锚定在以下 GA102 硬件常数上：</p>
+<div class="table-wrap"><table>
+<thead>
+<tr>
+<th>硬件微架构参数</th>
+<th>RTX A6000（Ampere GA102, CC 8.6）</th>
+<th>对 SGEMM 优化的直接含义</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><strong>SM 数量</strong></td>
+<td>84 SMs</td>
+<td>决定并行 Block 容量与 Wave Quantization 粒度</td>
+</tr>
+<tr>
+<td><strong>每 SM Warp Scheduler</strong></td>
+<td>4 个 / SM</td>
+<td>每周期每 SM 最多发射 4 条 Warp 指令（每调度器 1 条）</td>
+</tr>
+<tr>
+<td><strong>每 SM FP32 CUDA Cores</strong></td>
+<td>128 个 / SM（全卡 10,752 核）</td>
+<td>每周期每 SM 最多执行 128 次 FP32 FMA（256 FLOP/cycle）</td>
+</tr>
+<tr>
+<td><strong>FP32 算力参考值</strong></td>
+<td>约 30 TFLOP/s（Boost 标称 38.7 TFLOP/s）</td>
+<td>决定 Compute-Bound 理论天花板</td>
+</tr>
+<tr>
+<td><strong>全局显存（GMEM）规格</strong></td>
+<td>48 GB GDDR6，384-bit 位宽，<strong>768 GB/s</strong></td>
+<td>决定 Memory-Bound 天花板与 Roofline 拐点</td>
+</tr>
+<tr>
+<td><strong>片上 L2 缓存</strong></td>
+<td>6 MB（全 SM 共享，最小传输粒度 <strong>32 B Sector</strong>）</td>
+<td>远小于 $4096^2 \times 4\text{ B} = 67\text{ MB}$ 单矩阵体积</td>
+</tr>
+<tr>
+<td><strong>每 SM L1 / SMEM 统一 SRAM</strong></td>
+<td>128 KB / SM（SMEM 最高可配至 100 KB）</td>
+<td>决定 Blocktiling 缓存上限（Kernel 3+ 的核心舞台）</td>
+</tr>
+<tr>
+<td><strong>每 SM 寄存器文件</strong></td>
+<td>65,536 个 32-bit 寄存器（256 KB）</td>
+<td>单线程上限 255 寄存器，直接制约 Occupancy</td>
+</tr>
+<tr>
+<td><strong>每 Block / 每 SM 最大线程数</strong></td>
+<td>1,024 线程 / Block；1,536 线程（48 Warps）/ SM</td>
+<td>决定 1024 线程 Block 每 SM 最多仅能驻留 1 个 Block</td>
+</tr>
+</tbody>
+</table></div>
+<h2 id="2-朴素映射逻辑与分块量化tile-quantization">2. 朴素映射逻辑与分块量化（Tile Quantization）</h2>
+<p>Kernel 1 的思路最为直白：输出矩阵 $C \in \mathbb{R}^{M \times N}$ 有 $M \times N$ 个元素，就启动至少 $M \times N$ 个线程，令<strong>每个线程独占计算一个元素 $C_{x, y}$</strong>：</p>
+<pre><code class="hljs language-cpp"><span class="hljs-comment">// Host 侧启动配置（runner.cu）</span>
+<span class="hljs-function">dim3 <span class="hljs-title">gridDim</span><span class="hljs-params">(CEIL_DIV(M, <span class="hljs-number">32</span>), CEIL_DIV(N, <span class="hljs-number">32</span>), <span class="hljs-number">1</span>)</span></span>;
+<span class="hljs-function">dim3 <span class="hljs-title">blockDim</span><span class="hljs-params">(<span class="hljs-number">32</span>, <span class="hljs-number">32</span>, <span class="hljs-number">1</span>)</span></span>;
+sgemm_naive&lt;&lt;&lt;gridDim, blockDim&gt;&gt;&gt;(M, N, K, alpha, A, B, beta, C);
+</code></pre>
+<pre><code class="hljs language-cpp"><span class="hljs-comment">// Device 侧核心循环（src/kernels/1_naive.cuh）</span>
+<span class="hljs-type">const</span> uint x = blockIdx.x * blockDim.x + threadIdx.x;
+<span class="hljs-type">const</span> uint y = blockIdx.y * blockDim.y + threadIdx.y;
+
+<span class="hljs-keyword">if</span> (x &lt; M &amp;&amp; y &lt; N) {
+  <span class="hljs-type">float</span> tmp = <span class="hljs-number">0.0</span>;
+  <span class="hljs-keyword">for</span> (<span class="hljs-type">int</span> i = <span class="hljs-number">0</span>; i &lt; K; ++i) {
+    tmp += A[x * K + i] * B[i * N + y];
+  }
+  C[x * N + y] = alpha * tmp + beta * C[x * N + y];
+}
+</code></pre>
+<figure class="book-figure"><img src="../../assets/images/naive-kernel.png" alt="朴素 CUDA SGEMM Kernel 映射：单线程独立计算 A 的第 x 行与 B 的第 y 列点积" loading="lazy" /><figcaption>朴素 CUDA SGEMM Kernel 映射：单线程独立计算 A 的第 x 行与 B 的第 y 列点积</figcaption></figure>
+<p>由于每个输出位置 $(x, y)$ 只归唯一线程写入，Kernel 1 天然不存在写冲突（Write Hazard），无需 <code>__syncthreads()</code> 或原子操作。</p>
+<h3 id="固定-block-尺寸碰上任意矩阵尺寸tile-quantization">固定 Block 尺寸碰上任意矩阵尺寸：Tile Quantization</h3>
+<p>当矩阵尺寸 $M$ 或 $N$ 不能被 Block 边长（32）整除时，<code>CEIL_DIV(M, 32)</code> 会多启动一行或一列边缘 Block。下图直观展示了这一现象——即 <strong>Tile Quantization（分块量化）</strong>：</p>
+<figure class="book-figure"><img src="../../assets/images/Tile_quantization.png" alt="Tile Quantization（分块量化）示意图：9 个等尺寸 Block 中仅有 4 个满载有效线程" loading="lazy" /><figcaption>Tile Quantization（分块量化）示意图：9 个等尺寸 Block 中仅有 4 个满载有效线程</figcaption></figure>
+<p>从硬件执行角度看，Tile Quantization 会在两个层级造成吞吐折损：</p>
+<ol>
+<li><strong>Warp 内无效通道（Masked-off SIMT Lanes）</strong>：处于右边缘与下边缘的 Warp 内部，部分线程满足 <code>x &lt; M &amp;&amp; y &lt; N</code>，其余线程不满足。SIMT 硬件仍须为整个 32 线程 Warp 发射全部 $K$ 轮循环指令，只是通过执行掩码（Active Mask / Predication）屏蔽掉越界通道的写回，等价于白白消耗了 FMA 发射槽与访存带宽。</li>
+<li><strong>SM 级波次量化（Wave Quantization，延伸概念）</strong>：即使矩阵维度恰好整除 Block 尺寸，若 Grid 的总 Block 数不能被“全卡单波次并行 Block 容量”（$\text{Active Blocks/SM} \times 84\text{ SMs}$）整除，最后一波执行时部分 SM 将处于完全空转状态。</li>
+</ol>
+<details class="problem-details"><summary>自测推导：当矩阵为 4092 × 4092（如原著博客示例）且 blockDim = (32, 32) 时，Tile Quantization 浪费了多少线程？</summary><div class="details-body"><p>计算步骤如下：</p>
+<ol>
+<li>每个维度启动的 Block 数：
+\[\lceil 4092 / 32 \rceil = \lceil 127.875 \rceil = 128\text{ 个 Block}\]</li>
+<li>全 Grid 启动的总线程数：
+\[(128 \times 32) \times (128 \times 32) = 4096 \times 4096 = 16,777,216\text{ 线程}\]</li>
+<li>实际有效输出元素数：
+\[4092 \times 4092 = 16,744,464\text{ 线程}\]</li>
+<li>闲置线程数与占比：
+\[\text{闲置线程} = 16,777,216 - 16,744,464 = 32,752\text{ 线程} \approx 0.195\%\]</li>
+</ol>
+<p>可见在 $4092^2$ 这种大矩阵上，Tile Quantization 的开销不到 0.2%，绝不是 Kernel 1 慢了 75 倍的元凶；但在小矩阵或大 Tile（例如 <code>BM = BN = 128</code> 面对 $M = 130$）场景下，Tile Quantization 浪费率可瞬间飙升至 50% 以上。</p>
+</div></details>
+<h2 id="3-rtx-a6000-roofline-模型与理论最短耗时推导">3. RTX A6000 Roofline 模型与理论最短耗时推导</h2>
+<p>在着手优化任何 GPU Kernel 之前，必须先建立<strong>与具体实现无关的物理性能下界</strong>，明确算子在目标硬件上究竟受限于<strong>算力（Compute-Bound）</strong>还是<strong>显存带宽（Memory-Bound）</strong>。</p>
+<p>请先使用下方交互实验室，调整矩阵尺寸、GPU FP32 峰值算力与显存带宽，观察算术强度与 Roofline 拐点的变化：</p>
+<div data-widget="sgemm-roofline"></div>
+<h3 id="逐步数学推导以原著-n-4092-与基准-n-4096-为例">逐步数学推导（以原著 $N = 4092$ 与基准 $N = 4096$ 为例）</h3>
+<h4>第一步：计算总浮点运算量（FLOPs）</h4>
+<p>对于标准 SGEMM 运算 $C = \alpha (A B) + \beta C$，其中 $A \in \mathbb{R}^{M \times K}$、$B \in \mathbb{R}^{K \times N}$、$C \in \mathbb{R}^{M \times N}$：</p>
+<ul>
+<li>每个 $C_{x, y}$ 的点积需要 $K$ 次乘法与 $K$ 次加法（映射为 $K$ 条 <code>FFMA</code> 指令，每条计 2 FLOP），共 $2K$ FLOP；</li>
+<li>最终的缩放累加 $\alpha \cdot \text{tmp} + \beta \cdot C_{x,y}$ 约引入 $O(MN)$ 次操作（原著简化计入 $+MN$）。</li>
+</ul>
+<p>因此总计算量为：</p>
+<p>\[\text{FLOPs}(N) = 2 N^3 + N^2\]</p>
+<p>代入 $N = 4092$（与 $N = 4096$ 对照）：</p>
+<ul>
+<li>$N = 4092$：$2 \times 4092^3 + 4092^2 = 137,041,389,552\text{ FLOP} \approx \mathbf{137.04\text{ GFLOP}}$</li>
+<li>$N = 4096$：$2 \times 4096^3 + 4096^2 = 137,455,730,688\text{ FLOP} \approx \mathbf{137.46\text{ GFLOP}}$</li>
+</ul>
+<h4>第二步：计算全局显存绝对最小数据搬运量</h4>
+<p>假设片上缓存无限大，输入矩阵的每个 FP32（4 Bytes）元素只需从 GMEM 读取一次、输出矩阵写回一次：</p>
+<ul>
+<li><strong>$\beta \neq 0$（完整 GEMM：读 $A, B, C$，写 $C$）</strong>：
+<ul>
+<li>最小读取量：$3 \times 4092^2 \times 4\text{ B} = 200.93\text{ MB} \approx \mathbf{201\text{ MB}}$</li>
+<li>最小写入量：$1 \times 4092^2 \times 4\text{ B} = 66.98\text{ MB} \approx \mathbf{67\text{ MB}}$</li>
+<li>绝对最小总流量：$4 \times 4092^2 \times 4\text{ B} = 267.91\text{ MB} \approx \mathbf{268\text{ MB}}$（$N = 4096$ 时为 $268.44\text{ MB}$）</li>
+</ul>
+</li>
+<li><strong>$\beta = 0$（纯矩阵乘：读 $A, B$，写 $C$，交互计算器默认口径）</strong>：
+<ul>
+<li>绝对最小总流量：$3 \times 4096^2 \times 4\text{ B} = 201.33\text{ MB}$</li>
+</ul>
+</li>
+</ul>
+<h4>第三步：Roofline 拐点与纯计算 / 纯访存时间下界</h4>
+<p>GPU 的 <strong>Roofline 拐点（Ridge Point，亦称机器平衡点）</strong> 定义为峰值算力与峰值显存带宽之比：</p>
+<p>\[I_{\text{ridge}} = \frac{P_{\text{peak}}}{B_{\text{peak}}}\]</p>
+<p>以原著采用的 RTX A6000 参考参数（$P_{\text{peak}} = 30\text{ TFLOP/s}$，$B_{\text{peak}} = 768\text{ GB/s}$）计算：</p>
+<p>\[I_{\text{ridge}} = \frac{30 \times 10^{12}\text{ FLOP/s}}{768 \times 10^{9}\text{ Byte/s}} \approx \mathbf{39.06\text{ FLOP/Byte}}\]</p>
+<p>而 $4092^2$ SGEMM 算法的<strong>理想算术强度（Algorithmic Arithmetic Intensity）</strong>高达：</p>
+<p>\[I_{\text{ideal}} = \frac{2 N^3 + N^2}{4 N^2 \cdot 4\text{ B}} \approx \frac{N}{8}\text{ FLOP/Byte} = \frac{4092}{8} \approx \mathbf{511.5\text{ FLOP/Byte}}\]</p>
+<p>（若 $\beta = 0$，则 $I_{\text{ideal}} \approx \frac{N}{6} \approx 682.7\text{ FLOP/Byte}$。）</p>
+<p>将总工作量分别除以硬件峰值算力与峰值带宽，立得两项物理时间下界：</p>
+<p>\[t_{\text{compute}} = \frac{137.04\text{ GFLOP}}{30\text{ TFLOP/s}} \approx \mathbf{4.57\text{ ms}} \qquad (\text{原文写作 } 4.5\text{ ms})\]</p>
+<p>\[t_{\text{mem}} = \frac{267.91\text{ MB}}{768\text{ GB/s}} \approx \mathbf{0.349\text{ ms}} \qquad (\text{原文写作 } 0.34\text{ ms})\]</p>
+<p>由于 $I_{\text{ideal}} \approx 511.5\text{ FLOP/B}$ 远超硬件拐点 $39.1\text{ FLOP/B}$（高出约 <strong>13 倍</strong>），只要优化后的实现能让实际 GMEM 流量控制在绝对下限（268 MB）的 10–13 倍以内（即 $< 2.7\text{ GB}$，而 cuBLAS 实际仅加载了约 <strong>500 MB</strong>），整个内核就稳稳落在 <strong>Compute-Bound</strong> 区域。</p>
+<div class="callout"><p><strong>为什么换用 Tensor Core 后，$4092^2$ 矩阵乘法反而会变成 Memory-Bound？</strong></p>
+<p>RTX A6000 的 Tensor Core 标称算力高达 <strong>309 TFLOP/s</strong>（提升 10 倍），但显存带宽依然是 <strong>768 GB/s</strong>。此时：</p>
+<ul>
+<li>硬件拐点飙升至 $I_{\text{ridge, TC}} = 309,000 / 768 \approx \mathbf{402.3\text{ FLOP/Byte}}$；</li>
+<li>纯计算时间骤降至 $t_{\text{compute, TC}} = 137\text{ GFLOP} / 309\text{ TFLOP/s} \approx \mathbf{0.44\text{ ms}}$，几乎与理想访存下界 $0.35\text{ ms}$ 持平；</li>
+<li>一旦实际访存存在 2× 的数据重读开销（约 500 MB，耗时 $0.65\text{ ms}$），算子便立刻被显存带宽卡死。这解释了为何现代 Hopper/Blackwell 架构疯狂堆叠 HBM3e 带宽与 TMA 异步流水线。</li>
+</ul>
+</div>
+<h3 id="理论极限-vs-cublas-vs-kernel-1-全景对照">理论极限 vs cuBLAS vs Kernel 1 全景对照</h3>
+<div class="table-wrap"><table>
+<thead>
+<tr>
+<th>方案 / 参考线</th>
+<th>实际 / 理论耗时（$4096^2$）</th>
+<th>有效算力</th>
+<th>GMEM 总流量</th>
+<th>有效算术强度</th>
+<th>瓶颈性质</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><strong>理论物理下界（30 TFLOP/s, 768 GB/s）</strong></td>
+<td><strong>4.57 ms</strong>（计算）/ <strong>0.35 ms</strong>（访存）</td>
+<td>30,000 GFLOP/s</td>
+<td>268 MB（理想最小）</td>
+<td>511.5 FLOP/B</td>
+<td>Compute-Bound</td>
+</tr>
+<tr>
+<td><strong>cuBLAS FP32（实测基线）</strong></td>
+<td><strong>5.91 ms</strong></td>
+<td><strong>23,249.6 GFLOP/s</strong>（100%）</td>
+<td>~500 MB</td>
+<td>~275 FLOP/B</td>
+<td>Compute-Bound（逼近指令/功耗墙）</td>
+</tr>
+<tr>
+<td><strong>Kernel 1：朴素实现（实测）</strong></td>
+<td><strong>~445–500 ms</strong></td>
+<td><strong>309.0 GFLOP/s</strong>（1.3%）</td>
+<td>理论零缓存 <strong>548 GB</strong></td>
+<td>零缓存 <strong>0.25 FLOP/B</strong></td>
+<td><strong>极端 Memory-Bound + 非合并访存</strong></td>
+</tr>
+</tbody>
+</table></div>
+<h2 id="4-硬件级剖析为何-kernel-1-暴跌至-309-gflops">4. 硬件级剖析：为何 Kernel 1 暴跌至 309 GFLOP/s？</h2>
+<p>理论告诉我们 $4092^2$ SGEMM 应该只需约 5 ms，而 Kernel 1 跑了近 <strong>500 ms</strong>——足足慢了两个数量级。根本原因并不在浮点计算本身，而是由<strong>数据复用缺失</strong>与<strong>Warp 非合并访存</strong>叠加制造的显存灾难。</p>
+<figure class="book-figure"><img src="../../assets/images/naive_kernel_mem_access.png" alt="朴素 Kernel 的全局内存访存模式：线程 A（红）与线程 B（绿）读取 A 的不同行与 B 的同一列" loading="lazy" /><figcaption>朴素 Kernel 的全局内存访存模式：线程 A（红）与线程 B（绿）读取 A 的不同行与 B 的同一列</figcaption></figure>
+<h3 id="根因一零缓存复用导致-2045-倍显存流量爆炸">根因一：零缓存复用导致 2,045 倍显存流量爆炸</h3>
+<p>在 Kernel 1 的内层循环中：</p>
+<pre><code class="hljs language-cpp"><span class="hljs-keyword">for</span> (<span class="hljs-type">int</span> i = <span class="hljs-number">0</span>; i &lt; K; ++i) {
+  tmp += A[x * K + i] * B[i * N + y];
+}
+</code></pre>
+<p>每执行 1 次 FMA（2 FLOP），线程就发出 2 条 <code>LDG.E</code> 指令从全局内存加载 2 个 <code>float</code>（共 8 Bytes）。在没有片上缓存命中的最坏假设下：</p>
+<ul>
+<li><strong>单线程访存量</strong>：读取 $A$ 的一整行（$K$ 个 float）+ $B$ 的一整列（$K$ 个 float）+ $C$ 的原值（1 个 float）= $2K + 1$ 个 float；</li>
+<li><strong>全矩阵总访存量</strong>（$N = 4092$）：
+\[4092^2 \times (2 \times 4092 + 1) \times 4\text{ B} = 548,148,808,960\text{ B} \approx \mathbf{548\text{ GB}}\]
+这是理论绝对下限 268 MB 的 <strong>2,045 倍</strong>！</li>
+<li><strong>单线程算术强度</strong>：
+\[I_{\text{K1, no-cache}} = \frac{2\text{ FLOP}}{2 \times 4\text{ B}} = \mathbf{0.25\text{ FLOP/Byte}}\]</li>
+</ul>
+<p>把 $I = 0.25\text{ FLOP/B}$ 代入 Roofline 模型：哪怕我们奇迹般地跑满 RTX A6000 全部 768 GB/s 带宽，理论算力天花板也被死死锁死在 $0.25 \times 768 = \mathbf{192\text{ GFLOP/s}}$！（Kernel 1 实测能跑到 309 GFLOP/s，全靠 L1/L2 缓存捕获了一部分跨线程重复读取的 $B$ 列数据与部分行局部性。）</p>
+<h3 id="根因二warp-级跨步非合并访存8-sector-带宽放大">根因二：Warp 级跨步非合并访存（8× Sector 带宽放大）</h3>
+<p>比“流量大”更致命的，是 Kernel 1 的索引写法直接撞上了 GPU <strong>Global Memory Coalescing（全局内存合并）</strong> 的枪口。</p>
+<p>回顾第 1 节：在 <code>blockDim(32, 32)</code> 下，<strong>Warp 0 由 <code>threadIdx.y == 0</code> 且 <code>threadIdx.x = 0, 1, ..., 31</code> 的 32 个线程组成</strong>。现在把它们代入 <code>1_naive.cuh</code> 的坐标公式：</p>
+<pre><code class="hljs language-cpp"><span class="hljs-type">const</span> uint x = blockIdx.x * blockDim.x + threadIdx.x; <span class="hljs-comment">// 在同一 Warp 内从 0 变到 31！</span>
+<span class="hljs-type">const</span> uint y = blockIdx.y * blockDim.y + threadIdx.y; <span class="hljs-comment">// 在同一 Warp 内恒定不变！</span>
+</code></pre>
+<p>当 Warp 0 执行到内层循环第 <code>i</code> 步时，32 个线程同时发出的内存地址分布如下：</p>
+<div class="table-wrap"><table>
+<thead>
+<tr>
+<th>访存表达式</th>
+<th>Warp 0 内第 $t$ 号通道（$t \in [0, 31]$）的地址</th>
+<th>相邻通道地址步长（Stride）</th>
+<th>GPU 内存控制器硬件行为</th>
+<th>有效带宽利用率</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><strong><code>B[i * N + y]</code></strong></td>
+<td><code>B + i * N + y_0</code>（32 线程完全相同）</td>
+<td><strong>0 Bytes</strong></td>
+<td>触发硬件<strong>广播（Broadcast）</strong>：仅取 1 个 32 B Sector 分发给全 Warp</td>
+<td>仅用 4 B/32 B（但 32 线程共享同一标量，无额外事务放大）</td>
+</tr>
+<tr>
+<td><strong><code>A[x * K + i]</code></strong></td>
+<td><code>A + (x_0 + t) * K + i</code></td>
+<td><strong>$K \times 4\text{ B} = 16,384\text{ B}$（16 KB！）</strong></td>
+<td><strong>完全非合并！</strong> 32 个地址落在 32 个互不相邻的 32 B Sector 中，必须发起 <strong>32 次独立 Sector 事务（1,024 B）</strong></td>
+<td><strong>$128\text{ B} / 1024\text{ B} = 12.5\%$（8× 带宽浪费！）</strong></td>
+</tr>
+<tr>
+<td><strong><code>C[x * N + y]</code></strong></td>
+<td><code>C + (x_0 + t) * N + y_0</code></td>
+<td><strong>$N \times 4\text{ B} = 16,384\text{ B}$（16 KB！）</strong></td>
+<td>同上，最终读改写 $C$ 同样跨步 16 KB，触发 32 个独立写回 Sector</td>
+<td><strong>12.5%</strong></td>
+</tr>
+</tbody>
+</table></div>
+<blockquote>
+<p><strong>排雷提示（原著符号说明）</strong>：原著正文用矩阵坐标 <code>(row, col)</code> 举了 <code>(0, 0)</code> 与 <code>(0, 1)</code> 两个线程“读同一列 $B$、不同行 $A$”的例子。对应到代码中的 <code>x = row, y = col</code>（即 <code>x</code> 绑定 <code>threadIdx.x</code>，<code>y</code> 绑定 <code>threadIdx.y</code>），这两个处于同一 Warp 内相邻的线程正是 <code>(threadIdx.x=0, threadIdx.y=0)</code> 和 <code>(threadIdx.x=1, threadIdx.y=0)</code>——它们的 <code>x</code>（行号）不同而 <code>y</code>（列号）相同。</p>
+</blockquote>
+<p>从 L2/GDDR6 硬件视角看，一个 Warp 读取 <code>A[x * K + i]</code> 原本只需要 <strong>128 Bytes</strong>（$32 \times 4\text{ B}$，理想情况下只需 4 个连续的 32-Byte Sector，即 1 条完整 128-Byte L1 缓存行）。但由于相邻通道的步长高达 16 KB，内存控制器不得不搬运 <strong>32 个独立的 32-Byte Sector = 1,024 Bytes</strong>，其中高达 <strong>87.5%（896 Bytes）</strong> 的数据在当前周期根本用不上！虽然这些被顺带拉进 L1/L2 缓存的同行后续元素 <code>A[x * K + i + 1 .. i + 7]</code> 在接下来的 7 次循环中会被 L1/L2 命中（这也是 K1 实际能达到 309 GFLOP/s 而非更低的原因），但大量并发 Warp 同时跨步冲刷 L1/L2 缓存，会导致严重的 <strong>Cache Thrashing（缓存抖动）</strong> 与极高的 <strong>Long Scoreboard Stall（长记分板访存停顿）</strong>。</p>
+<details class="problem-details"><summary>自测推导：如果 L1/L2 缓存完全失效且受 8× 非合并放大拖累，Kernel 1 的极限吞吐会跌到多少？</summary><div class="details-body"><p>让我们逐项核算单次 Warp 迭代（执行 32 次 FMA = 64 FLOP）在零缓存时的真实 GMEM 字节传输量：</p>
+<ol>
+<li><strong>读取 <code>A[x * K + i]</code></strong>：32 个线程跨步 16 KB，触发 32 个 32-Byte Sector：
+\[\text{Bytes}_A = 32 \times 32\text{ B} = 1,024\text{ B}\]</li>
+<li><strong>读取 <code>B[i * N + y]</code></strong>：32 个线程读取同一地址，触发 1 个 32-Byte Sector 并广播：
+\[\text{Bytes}_B = 1 \times 32\text{ B} = 32\text{ B}\]</li>
+<li><strong>有效 Warp 级算术强度（按真实显存 Sector 流量计）</strong>：
+\[I_{\text{K1, real-sector}} = \frac{64\text{ FLOP}}{1,024\text{ B} + 32\text{ B}} = \frac{64}{1,056} \approx \mathbf{0.0606\text{ FLOP/Byte}}\]</li>
+<li><strong>零缓存 Roofline 上限</strong>：
+\[P_{\text{K1, no-cache}} = 0.0606\text{ FLOP/B} \times 768\text{ GB/s} \approx \mathbf{46.5\text{ GFLOP/s}}\]</li>
+</ol>
+<p>实测值（309 GFLOP/s）之所以比 46.5 GFLOP/s 高出约 6.6 倍，恰恰证明了 L1/L2 缓存默默帮 <code>A[x*K+i..i+7]</code> 的顺序读取与 <code>B</code> 的跨 Warp 复用兜住了底——但即便有 L1/L2 救火，离 23,250 GFLOP/s 的 cuBLAS 依然相差 75 倍！</p>
+</div></details>
+<h2 id="5-优化路线图预告从-kernel-1-迈向-kernel-2">5. 优化路线图预告：从 Kernel 1 迈向 Kernel 2</h2>
+<p>既然已经精准定位了第一道物理瓶颈，我们的第一刀就能切在最痛的位置：</p>
+<div class="table-wrap"><table>
+<thead>
+<tr>
+<th>对比维度</th>
+<th>Kernel 1（当前：<code>x ← threadIdx.x</code>, <code>y ← threadIdx.y</code>）</th>
+<th>Kernel 2（下一章：交换 <code>x</code>/<code>y</code> 映射）</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><strong>同 Warp 32 线程访问 $A$</strong></td>
+<td>跨步 $K \times 4\text{ B}$（16 KB），32 次 Sector 事务</td>
+<td>32 线程读<strong>同一标量</strong>，1 次 Sector 广播</td>
+</tr>
+<tr>
+<td><strong>同 Warp 32 线程访问 $B$</strong></td>
+<td>32 线程读同一标量，1 次 Sector 广播</td>
+<td><strong>连续 128 B 合并读取</strong>，仅 4 次连续 Sector 事务</td>
+</tr>
+<tr>
+<td><strong>同 Warp 32 线程写回 $C$</strong></td>
+<td>跨步 $N \times 4\text{ B}$（16 KB），32 次 Sector 事务</td>
+<td><strong>连续 128 B 合并写回</strong>，仅 4 次连续 Sector 事务</td>
+</tr>
+<tr>
+<td><strong>RTX A6000 实测性能</strong></td>
+<td><strong>309.0 GFLOP/s</strong>（1.3% cuBLAS）</td>
+<td><strong>1,986.5 GFLOP/s</strong>（8.5% cuBLAS，<strong>+6.4× 暴涨</strong>）</td>
+</tr>
+</tbody>
+</table></div>
+<p>仅仅交换两行索引映射，让同一个 Warp 内的相邻线程去负责矩阵 $C$ 的<strong>同一行、连续 32 列</strong>，我们将在下一章见证零算法改动下的 <strong>6.4 倍性能飞跃</strong>。</p>
+</article>
+      
+      <nav class="chapter-pager" aria-label="章节导航">
+        <a class="pager-card prev" href="../index.html"><span class="pager-dir">← 上一章 (Part 0)</span><span class="pager-title">总览与基准测试全景</span></a>
+        <a class="pager-card next" href="../k2-coalescing/"><span class="pager-dir">下一章 (Part 2) →</span><span class="pager-title">K2：Global Memory 合并</span></a>
+      </nav>
+    </main>
+    <aside class="toc-sidebar" aria-label="本页目录"><div class="toc-title">本页目录</div><ul class="toc-list"><li class="toc-h2"><a href="#1-cuda-线程层次与-ga102-物理微架构映射">1. CUDA 线程层次与 GA102 物理微架构映射</a></li><li class="toc-h3"><a href="#逻辑索引如何折叠为物理-warp">逻辑索引如何折叠为物理 Warp</a></li><li class="toc-h3"><a href="#本系列基准测试硬件nvidia-rtx-a6000ga102关键微架构参数">本系列基准测试硬件：NVIDIA RTX A6000（GA102）关键微架构参数</a></li><li class="toc-h2"><a href="#2-朴素映射逻辑与分块量化tile-quantization">2. 朴素映射逻辑与分块量化（Tile Quantization）</a></li><li class="toc-h3"><a href="#固定-block-尺寸碰上任意矩阵尺寸tile-quantization">固定 Block 尺寸碰上任意矩阵尺寸：Tile Quantization</a></li><li class="toc-h2"><a href="#3-rtx-a6000-roofline-模型与理论最短耗时推导">3. RTX A6000 Roofline 模型与理论最短耗时推导</a></li><li class="toc-h3"><a href="#逐步数学推导以原著-n-4092-与基准-n-4096-为例">逐步数学推导（以原著 $N = 4092$ 与基准 $N = 4096$ 为例）</a></li><li class="toc-h3"><a href="#理论极限-vs-cublas-vs-kernel-1-全景对照">理论极限 vs cuBLAS vs Kernel 1 全景对照</a></li><li class="toc-h2"><a href="#4-硬件级剖析为何-kernel-1-暴跌至-309-gflops">4. 硬件级剖析：为何 Kernel 1 暴跌至 309 GFLOP/s？</a></li><li class="toc-h3"><a href="#根因一零缓存复用导致-2045-倍显存流量爆炸">根因一：零缓存复用导致 2,045 倍显存流量爆炸</a></li><li class="toc-h3"><a href="#根因二warp-级跨步非合并访存8-sector-带宽放大">根因二：Warp 级跨步非合并访存（8× Sector 带宽放大）</a></li><li class="toc-h2"><a href="#5-优化路线图预告从-kernel-1-迈向-kernel-2">5. 优化路线图预告：从 Kernel 1 迈向 Kernel 2</a></li></ul></aside>
+  </div>
+  <div class="lightbox" id="imgLightbox" hidden><img id="lightboxImg" src="" alt="" /></div>
+  <script src="../../assets/app.js"></script>
+  <script src="../../assets/widgets.js"></script>
+</body>
+</html>

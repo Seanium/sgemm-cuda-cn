@@ -1,0 +1,461 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Kernel 9：CUDA 模板参数化与自动化超参搜索（Autotuning） · 完整译文版 · SGEMM_CUDA</title>
+  <meta name="description" content="19,721 GFLOP/s（84.8% cuBLAS）：BM/BN/BK/TM/TN 搜索空间、寄存器溢出边界与搜索脚本" />
+  <link rel="stylesheet" href="../assets/styles.css" />
+  <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/highlight.js@11.10.0/styles/github-dark.min.css" />
+  <script>
+    window.MathJax = {
+      tex: { inlineMath: [['$', '$'], ['\\(', '\\)']], displayMath: [['$$', '$$'], ['\\[', '\\]']], processEscapes: true, tags: 'ams' },
+      options: { skipHtmlTags: ['script', 'noscript', 'style', 'textarea', 'pre', 'code'] }
+    };
+  </script>
+  <script id="MathJax-script" async src="https://cdn.jsdelivr.net/npm/mathjax@3/es5/tex-mml-chtml.js"></script>
+</head>
+<body>
+  <div class="progress-bar" id="readProgress"></div>
+  <header class="site-header">
+    <div class="header-left">
+      <button type="button" class="menu-btn" id="menuToggle" aria-label="打开章节目录">☰</button>
+      <a class="brand" href="../index.html">SGEMM_CUDA<span>完整译文版</span></a>
+    </div>
+    <div class="header-right">
+      <nav class="version-switch" aria-label="切换阅读版本">
+        <a href="../guide/k9-autotuning/" class="">交互精学版</a>
+        <a href="./" class="active">完整译文版</a>
+      </nav>
+      <a class="icon-btn" href="https://siboehm.com/articles/22/CUDA-MMM" target="_blank" rel="noopener">原著 Worklog ↗</a>
+      <a class="icon-btn" href="https://github.com/Seanium/sgemm-cuda-cn" target="_blank" rel="noopener" aria-label="GitHub 仓库" title="查看 GitHub 仓库">
+        <svg viewBox="0 0 16 16" width="16" height="16" fill="currentColor" aria-hidden="true"><path d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27.68 0 1.36.09 2 .27 1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.013 8.013 0 0016 8c0-4.42-3.58-8-8-8z"/></svg>
+      </a>
+      <button type="button" class="icon-btn" id="themeToggle">☾ 深色</button>
+    </div>
+  </header>
+  <div class="sidebar-backdrop" id="sidebarBackdrop" hidden></div>
+  <div class="page-shell">
+    <aside class="sidebar" id="sidebarNav" aria-label="全书章节导航"><div class="sidebar-group-title">基线与内存优化</div>
+<a class="nav-link" href="../index.html"><span class="nav-part">P0</span><span>总览与基准测试全景</span></a>
+<a class="nav-link" href="../k1-naive/"><span class="nav-part">P1</span><span>K1：朴素实现与理论下界</span></a>
+<a class="nav-link" href="../k2-coalescing/"><span class="nav-part">P2</span><span>K2：Global Memory 合并</span></a>
+<a class="nav-link" href="../k3-smem-blocking/"><span class="nav-part">P3</span><span>K3：共享内存分块缓存</span></a>
+<div class="sidebar-group-title">分块与向量化</div>
+<a class="nav-link" href="../k4-1d-blocktiling/"><span class="nav-part">P4</span><span>K4：1D Blocktiling</span></a>
+<a class="nav-link" href="../k5-2d-blocktiling/"><span class="nav-part">P5</span><span>K5：2D Blocktiling</span></a>
+<a class="nav-link" href="../k6-vectorize/"><span class="nav-part">P6</span><span>K6：float4 向量化与转置</span></a>
+<div class="sidebar-group-title">进阶调优与前沿</div>
+<a class="nav-link" href="../k7-k8-bank-conflicts/"><span class="nav-part">P7</span><span>K7–K8：Bank Conflict 实测</span></a>
+<a class="nav-link active" href="../k9-autotuning/"><span class="nav-part">P8</span><span>K9：模板化自动调优</span></a>
+<a class="nav-link" href="../k10-warptiling/"><span class="nav-part">P9</span><span>K10：Warptiling 三级分块</span></a>
+<a class="nav-link" href="../k11-k12-double-buffering/"><span class="nav-part">P10</span><span>K11–K12：双缓冲与前沿延伸</span></a></aside>
+    <main class="article-wrap">
+      <header class="chapter-header">
+        <div class="chapter-kicker">Part 8 · 完整译文版</div>
+        <h1 class="chapter-title">Kernel 9：CUDA 模板参数化与自动化超参搜索（Autotuning）</h1>
+        <p class="chapter-subtitle">19,721 GFLOP/s（84.8% cuBLAS）：BM/BN/BK/TM/TN 搜索空间、寄存器溢出边界与搜索脚本</p>
+        <div class="chapter-meta">
+          <span>原著：<a href="https://github.com/siboehm/SGEMM_CUDA" target="_blank" rel="noopener">siboehm/SGEMM_CUDA ↗</a></span>
+          <span>·</span>
+          <a href="../guide/k9-autotuning/">切换至交互精学版 →</a>
+        </div>
+      </header>
+      <article class="prose"><p>经过前六轮结构性优化（全局内存合并、共享内存分块、1D/2D 寄存器分块、<code>float4</code> 向量化与 <code>As</code> 转置），我们在 RTX A6000 上已经达到 <strong>18,237.3 GFLOP/s（78.4% cuBLAS）</strong>。在跳过实测反而变慢的 Bank Conflict 专项实验（Kernel 7 与 Kernel 8）后，Kernel 9 将现有算子彻底参数化，通过自动化脚本系统搜索分块超参数空间，将 4096×4096×4096 FP32 SGEMM 性能进一步推升至 <strong>19,721.0 GFLOP/s（19.72 TFLOP/s，达到 cuBLAS 的 84.8%）</strong>。</p>
+<h2 id="kernel-9自动调优autotuning1注-1-我跳过了-kernel-7-和-kernel-8这两个内核是我此前探索如何最佳消除共享内存-bank-conflict存储体冲突时编写的它们确实消除了冲突但整体运行速度反而更慢因此此处不再展开">Kernel 9：自动调优（Autotuning）<button type="button" class="fn-ref" id="fnref-1" data-fn="1">[1]</button><span class="fn-inline" id="fn-inline-1" hidden><strong>[注 1]</strong> 我跳过了 Kernel 7 和 Kernel 8，这两个内核是我此前探索如何最佳消除共享内存 Bank Conflict（存储体冲突）时编写的。它们确实消除了冲突，但整体运行速度反而更慢，因此此处不再展开。</span></h2>
+<p>截至目前，我们已经累积了五个模板参数：</p>
+<ul>
+<li><code>BM</code>、<code>BN</code> 和 <code>BK</code>，用于指定每次从全局内存（GMEM）缓存到共享内存（SMEM）的数据量。</li>
+<li><code>TM</code> 和 <code>TN</code>，用于指定从共享内存（SMEM）缓存到寄存器（Register）的数据量。</li>
+</ul>
+<p>在 Kernel 6 中，这些参数被硬编码为 <code>BM=BN=128</code> 以及 <code>BK=TM=TN=8</code>。我编写了一个 Bash 脚本，用于遍历所有合理的参数组合并对它们的运行时间进行基准测试。要实现这一点，我必须确保两件事：</p>
+<ul>
+<li>明确哪些参数组合是合理的，并跳过不合理的组合。<button type="button" class="fn-ref" id="fnref-2" data-fn="2">[2]</button><span class="fn-inline" id="fn-inline-2" hidden><strong>[注 2]</strong> 一个不合理配置的例子：我希望将所有 SMEM 加载都向量化，因此 <code>BM * BK</code>（即 <code>As</code> 的元素总数）必须能被 <code>4 * NUM_THREADS</code> 整除——因为在 GMEM 到 SMEM 的加载循环的每一次迭代中，Block 内的每个线程都会发起一次 4 路宽（128-bit）的向量化加载。</span></li>
+<li>确保内核实现对于筛选后剩余的约 400 种不同超参数配置都是完全正确的。</li>
+</ul>
+<p>为此对代码进行的一系列必要改造，最终花了我相当长的时间。</p>
+<p>事实证明，最优参数会因 GPU 型号的不同而发生相当大的变化。<button type="button" class="fn-ref" id="fnref-3" data-fn="3">[3]</button><span class="fn-inline" id="fn-inline-3" hidden><strong>[注 3]</strong> 我猜这就是为什么像 Triton 这样的编译器会内置自动调优（Autotuning）例程。我也很好奇 cuBLAS 内部是如何处理的——他们很可能在 cuBLAS 二进制文件里内置了一张预计算好的映射表，将 <code>{GPU 型号, 矩阵尺寸, 数据类型, ...}</code> 直接映射到最优的 GEMM 实现。</span> 在我的 RTX A6000 上，将参数调整为 <code>BM=BN=128</code>、<code>BK=16</code>、<code>TM=TN=8</code> 使性能提升了 5%，从约 19 TFLOP/s 提升至约 20 TFLOP/s（在完整基准测试表中精确值为从 18,237.3 GFLOP/s 提升至 19,721.0 GFLOP/s）。而在一块 NVIDIA A100 SMX4 40GB 上，这同一套配置仅跑出 12 TFLOP/s，比自动调优器在该卡上找到的最优配置（<code>BM=BN=64</code>、<code>BK=16</code>、<code>TM=TN=4</code>，达到 12.6 TFLOP/s）低了 6%。<button type="button" class="fn-ref" id="fnref-4" data-fn="4">[4]</button><span class="fn-inline" id="fn-inline-4" hidden><strong>[注 4]</strong> A100 的 FP32 算力低于 A6000，这也是其绝对 FLOP/s 数值偏低的原因（cuBLAS 在 A100 上的 FP32 SGEMM 达到 14.7 TFLOP/s）。NVIDIA 官方标称 A100 的 FP32 峰值为 19.5 TFLOP/s，而 A6000 为 38.7 TFLOP/s。</span></p>
+<p>我无法确切解释为什么恰恰是这些特定参数组合产生了最优性能。自动调优确实行之有效，每一个高性能计算库都在使用它，但这种“知其然而不知其所以然”的结果也让人感到十分不痛快。<button type="button" class="fn-ref" id="fnref-5" data-fn="5">[5]</button><span class="fn-inline" id="fn-inline-5" hidden><strong>[注 5]</strong> 我确信，只要有足够的时间、足够底层的硬件性能计数器（Performance Counters）访问权限，再加上和 NVIDIA 工程师面对面交流的机会，我终究能把背后的原因彻底弄明白。怀着“计算机归根结底是可以被理解的”这样一种坚定信念，是一件好事。</span></p>
+<h2 id="完整源码srckernels9kernelautotunedcuh">完整源码：<code>src/kernels/9_kernel_autotuned.cuh</code></h2>
+<p>下面是上游仓库 <code>siboehm/SGEMM_CUDA</code> 中 Kernel 9 的完整内核源码：</p>
+<pre><code class="hljs language-cpp"><span class="hljs-meta">#<span class="hljs-keyword">pragma</span> once</span>
+
+<span class="hljs-meta">#<span class="hljs-keyword">include</span> <span class="hljs-string">&lt;algorithm&gt;</span></span>
+<span class="hljs-meta">#<span class="hljs-keyword">include</span> <span class="hljs-string">&lt;cassert&gt;</span></span>
+<span class="hljs-meta">#<span class="hljs-keyword">include</span> <span class="hljs-string">&lt;cstdio&gt;</span></span>
+<span class="hljs-meta">#<span class="hljs-keyword">include</span> <span class="hljs-string">&lt;cstdlib&gt;</span></span>
+<span class="hljs-meta">#<span class="hljs-keyword">include</span> <span class="hljs-string">&lt;cublas_v2.h&gt;</span></span>
+<span class="hljs-meta">#<span class="hljs-keyword">include</span> <span class="hljs-string">&lt;cuda_runtime.h&gt;</span></span>
+
+<span class="hljs-meta">#<span class="hljs-keyword">define</span> CEIL_DIV(M, N) (((M) + (N)-1) / (N))</span>
+<span class="hljs-type">const</span> <span class="hljs-type">int</span> K9_NUM_THREADS = <span class="hljs-number">256</span>;
+
+<span class="hljs-keyword">template</span> &lt;<span class="hljs-type">const</span> <span class="hljs-type">int</span> BM, <span class="hljs-type">const</span> <span class="hljs-type">int</span> BN, <span class="hljs-type">const</span> <span class="hljs-type">int</span> BK, <span class="hljs-type">const</span> <span class="hljs-type">int</span> TM, <span class="hljs-type">const</span> <span class="hljs-type">int</span> TN&gt;
+__global__ <span class="hljs-type">void</span> __launch_bounds__(K9_NUM_THREADS)
+    <span class="hljs-built_in">sgemmAutotuned</span>(<span class="hljs-type">int</span> M, <span class="hljs-type">int</span> N, <span class="hljs-type">int</span> K, <span class="hljs-type">float</span> alpha, <span class="hljs-type">float</span> *A, <span class="hljs-type">float</span> *B,
+                   <span class="hljs-type">float</span> beta, <span class="hljs-type">float</span> *C) {
+  <span class="hljs-type">const</span> uint cRow = blockIdx.y;
+  <span class="hljs-type">const</span> uint cCol = blockIdx.x;
+
+  <span class="hljs-comment">// size of warptile</span>
+  <span class="hljs-keyword">constexpr</span> <span class="hljs-type">int</span> WM = TM * <span class="hljs-number">16</span>;
+  <span class="hljs-keyword">constexpr</span> <span class="hljs-type">int</span> WN = TN * <span class="hljs-number">16</span>;
+  <span class="hljs-comment">// iterations of warptile</span>
+  <span class="hljs-keyword">constexpr</span> <span class="hljs-type">int</span> WMITER = <span class="hljs-built_in">CEIL_DIV</span>(BM, WM);
+  <span class="hljs-keyword">constexpr</span> <span class="hljs-type">int</span> WNITER = <span class="hljs-built_in">CEIL_DIV</span>(BN, WN);
+
+  <span class="hljs-comment">// Placement of the thread in the warptile</span>
+  <span class="hljs-type">const</span> <span class="hljs-type">int</span> threadCol = threadIdx.x % (WN / TN);
+  <span class="hljs-type">const</span> <span class="hljs-type">int</span> threadRow = threadIdx.x / (WN / TN);
+
+  <span class="hljs-comment">// allocate space for the current blocktile in smem</span>
+  __shared__ <span class="hljs-type">float</span> As[BM * BK];
+  __shared__ <span class="hljs-type">float</span> Bs[BK * BN];
+
+  <span class="hljs-comment">// Move blocktile to beginning of A&#x27;s row and B&#x27;s column</span>
+  A += cRow * BM * K;
+  B += cCol * BN;
+  C += cRow * BM * N + cCol * BN;
+
+  <span class="hljs-comment">// calculating the indices that this thread will load into SMEM</span>
+  <span class="hljs-comment">// we&#x27;ll load 128bit / 32bit = 4 elements per thread at each step</span>
+  <span class="hljs-type">const</span> uint innerRowA = threadIdx.x / (BK / <span class="hljs-number">4</span>);
+  <span class="hljs-type">const</span> uint innerColA = threadIdx.x % (BK / <span class="hljs-number">4</span>);
+  <span class="hljs-keyword">constexpr</span> uint rowStrideA = (K9_NUM_THREADS * <span class="hljs-number">4</span>) / BK;
+  <span class="hljs-type">const</span> uint innerRowB = threadIdx.x / (BN / <span class="hljs-number">4</span>);
+  <span class="hljs-type">const</span> uint innerColB = threadIdx.x % (BN / <span class="hljs-number">4</span>);
+  <span class="hljs-keyword">constexpr</span> uint rowStrideB = K9_NUM_THREADS / (BN / <span class="hljs-number">4</span>);
+
+  <span class="hljs-comment">// allocate thread-local cache for results in registerfile</span>
+  <span class="hljs-type">float</span> threadResults[WMITER * WNITER * TM * TN] = {<span class="hljs-number">0.0</span>};
+  <span class="hljs-type">float</span> regM[TM] = {<span class="hljs-number">0.0</span>};
+  <span class="hljs-type">float</span> regN[TN] = {<span class="hljs-number">0.0</span>};
+
+  <span class="hljs-comment">// outer-most loop over block tiles</span>
+  <span class="hljs-keyword">for</span> (uint bkIdx = <span class="hljs-number">0</span>; bkIdx &lt; K; bkIdx += BK) {
+    <span class="hljs-comment">// populate the SMEM caches</span>
+    <span class="hljs-keyword">for</span> (uint offset = <span class="hljs-number">0</span>; offset + rowStrideA &lt;= BM; offset += rowStrideA) {
+      float4 tmp = <span class="hljs-keyword">reinterpret_cast</span>&lt;float4 *&gt;(
+          &amp;A[(innerRowA + offset) * K + innerColA * <span class="hljs-number">4</span>])[<span class="hljs-number">0</span>];
+      <span class="hljs-comment">// transpose A while storing it</span>
+      As[(innerColA * <span class="hljs-number">4</span> + <span class="hljs-number">0</span>) * BM + innerRowA + offset] = tmp.x;
+      As[(innerColA * <span class="hljs-number">4</span> + <span class="hljs-number">1</span>) * BM + innerRowA + offset] = tmp.y;
+      As[(innerColA * <span class="hljs-number">4</span> + <span class="hljs-number">2</span>) * BM + innerRowA + offset] = tmp.z;
+      As[(innerColA * <span class="hljs-number">4</span> + <span class="hljs-number">3</span>) * BM + innerRowA + offset] = tmp.w;
+    }
+
+    <span class="hljs-keyword">for</span> (uint offset = <span class="hljs-number">0</span>; offset + rowStrideB &lt;= BK; offset += rowStrideB) {
+      <span class="hljs-keyword">reinterpret_cast</span>&lt;float4 *&gt;(
+          &amp;Bs[(innerRowB + offset) * BN + innerColB * <span class="hljs-number">4</span>])[<span class="hljs-number">0</span>] =
+          <span class="hljs-keyword">reinterpret_cast</span>&lt;float4 *&gt;(
+              &amp;B[(innerRowB + offset) * N + innerColB * <span class="hljs-number">4</span>])[<span class="hljs-number">0</span>];
+    }
+    __syncthreads();
+
+    <span class="hljs-keyword">for</span> (uint wmIdx = <span class="hljs-number">0</span>; wmIdx &lt; WMITER; ++wmIdx) {
+      <span class="hljs-keyword">for</span> (uint wnIdx = <span class="hljs-number">0</span>; wnIdx &lt; WNITER; ++wnIdx) {
+        <span class="hljs-comment">// calculate per-thread results</span>
+        <span class="hljs-keyword">for</span> (uint dotIdx = <span class="hljs-number">0</span>; dotIdx &lt; BK; ++dotIdx) {
+          <span class="hljs-comment">// block into registers</span>
+          <span class="hljs-keyword">for</span> (uint i = <span class="hljs-number">0</span>; i &lt; TM; ++i) {
+            regM[i] = As[dotIdx * BM + (wmIdx * WM) + threadRow * TM + i];
+          }
+          <span class="hljs-keyword">for</span> (uint i = <span class="hljs-number">0</span>; i &lt; TN; ++i) {
+            regN[i] = Bs[dotIdx * BN + (wnIdx * WN) + threadCol * TN + i];
+          }
+          <span class="hljs-keyword">for</span> (uint resIdxM = <span class="hljs-number">0</span>; resIdxM &lt; TM; ++resIdxM) {
+            <span class="hljs-keyword">for</span> (uint resIdxN = <span class="hljs-number">0</span>; resIdxN &lt; TN; ++resIdxN) {
+              threadResults[(wmIdx * TM + resIdxM) * (WNITER * TN) +
+                            wnIdx * TN + resIdxN] +=
+                  regM[resIdxM] * regN[resIdxN];
+            }
+          }
+        }
+      }
+    }
+    __syncthreads();
+    <span class="hljs-comment">// advance blocktile</span>
+    A += BK;     <span class="hljs-comment">// move BK columns to right</span>
+    B += BK * N; <span class="hljs-comment">// move BK rows down</span>
+  }
+
+  <span class="hljs-comment">// write out the results</span>
+  <span class="hljs-keyword">for</span> (uint wmIdx = <span class="hljs-number">0</span>; wmIdx &lt; WMITER; ++wmIdx) {
+    <span class="hljs-keyword">for</span> (uint wnIdx = <span class="hljs-number">0</span>; wnIdx &lt; WNITER; ++wnIdx) {
+      <span class="hljs-type">float</span> *C_interim = C + (wmIdx * WM * N) + (wnIdx * WN);
+      <span class="hljs-keyword">for</span> (uint resIdxM = <span class="hljs-number">0</span>; resIdxM &lt; TM; resIdxM += <span class="hljs-number">1</span>) {
+        <span class="hljs-keyword">for</span> (uint resIdxN = <span class="hljs-number">0</span>; resIdxN &lt; TN; resIdxN += <span class="hljs-number">4</span>) {
+          <span class="hljs-comment">// load C vector into registers</span>
+          float4 tmp = <span class="hljs-keyword">reinterpret_cast</span>&lt;float4 *&gt;(
+              &amp;C_interim[(threadRow * TM + resIdxM) * N + threadCol * TN +
+                         resIdxN])[<span class="hljs-number">0</span>];
+          <span class="hljs-comment">// perform GEMM update in reg</span>
+          <span class="hljs-type">const</span> <span class="hljs-type">int</span> i =
+              (wmIdx * TM + resIdxM) * (WNITER * TN) + wnIdx * TN + resIdxN;
+          tmp.x = alpha * threadResults[i + <span class="hljs-number">0</span>] + beta * tmp.x;
+          tmp.y = alpha * threadResults[i + <span class="hljs-number">1</span>] + beta * tmp.y;
+          tmp.z = alpha * threadResults[i + <span class="hljs-number">2</span>] + beta * tmp.z;
+          tmp.w = alpha * threadResults[i + <span class="hljs-number">3</span>] + beta * tmp.w;
+          <span class="hljs-comment">// write back</span>
+          <span class="hljs-keyword">reinterpret_cast</span>&lt;float4 *&gt;(&amp;C_interim[(threadRow * TM + resIdxM) * N +
+                                                threadCol * TN + resIdxN])[<span class="hljs-number">0</span>] =
+              tmp;
+        }
+      }
+    }
+  }
+}
+</code></pre>
+<h3 id="核心代码逐段解析">核心代码逐段解析</h3>
+<ol>
+<li><strong>固定线程数与 <code>__launch_bounds__(K9_NUM_THREADS)</code>（第 11–14 行）</strong>：
+<ul>
+<li>在 Kernel 5 和 Kernel 6 中，每个 Block 的线程数直接耦合于 <code>(BM * BN) / (TM * TN)</code>。一旦开放超参搜索（例如 <code>BM=BN=256, TM=TN=4</code>），耦合公式会要求单 Block 启动 $4096$ 个线程，直接突破 CUDA 1024 线程/Block 的硬件上限；反之，若 <code>BM=BN=64, TM=TN=8</code>，单 Block 又仅剩 64 线程（2 个 Warp），无法喂饱 SM 内的 4 个 Warp Scheduler。</li>
+<li>Kernel 9 将 <code>K9_NUM_THREADS</code> 解耦并固定为 <code>256</code>（8 个 Warp），同时通过 <code>__launch_bounds__(K9_NUM_THREADS)</code> 向 <code>ptxas</code> 显式承诺该 Kernel 每个 Block 最多只启动 256 个线程，从而允许编译器按 256 线程/Block 的上限规划寄存器分配预算（而不必按默认 1024 线程保守压低寄存器）。</li>
+</ul>
+</li>
+<li><strong>子块迭代维度 <code>WM / WN / WMITER / WNITER</code>（第 20–29 行）</strong>：
+<ul>
+<li>将 256 个线程固定排布为 $16 \times 16$ 的逻辑二维网格（因为 <code>WN / TN == 16</code> 恒成立，故 <code>threadCol = threadIdx.x % 16</code>、<code>threadRow = threadIdx.x / 16</code>）。</li>
+<li>单轮子块计算覆盖的矩阵尺寸为 <code>WM = 16 * TM</code> 行、<code>WN = 16 * TN</code> 列；为了覆盖整个 <code>BM × BN</code> 的 Block Tile，沿行方向循环 <code>WMITER = BM / WM</code> 次，沿列方向循环 <code>WNITER = BN / WN</code> 次。</li>
+<li>注意：作者在注释中将 <code>WM × WN</code> 称为“warptile”，但实际上它是由全部 256 个线程（8 个 Warp）共同执行的 Block 子分块迭代；真正按 32 线程 Warp 划分局部性的 Warptiling 将在下一章 Kernel 10 中正式登场。</li>
+</ul>
+</li>
+<li><strong>泛化的 <code>float4</code> 向量化搬运循环（第 42–71 行）</strong>：
+<ul>
+<li>相比 Kernel 6 默认一次循环即可搬完 <code>As</code> 与 <code>Bs</code>，当 <code>BM * BK &gt; 1024</code> 或 <code>BK * BN &gt; 1024</code> 时，256 个线程单次 <code>float4</code> 加载（共 $256 \times 4 = 1024$ 个 <code>float</code>）不足以填满整个共享内存分块。</li>
+<li>因此引入 <code>rowStrideA = (K9_NUM_THREADS * 4) / BK</code> 和 <code>rowStrideB = K9_NUM_THREADS / (BN / 4)</code>，以 <code>offset</code> 为步长循环搬运多行，同时保留了将 <code>A</code> 在写入 <code>As</code> 时原地转置的优化，保证后续计算阶段读 <code>As</code> 时沿 <code>M</code> 维度连续访问。</li>
+</ul>
+</li>
+<li><strong>三级外积计算与 <code>float4</code> 写回（第 74–126 行）</strong>：
+<ul>
+<li>每个线程在寄存器中维护大小为 <code>WMITER * WNITER * TM * TN = (BM * BN) / 256</code> 的累加数组 <code>threadResults</code>。</li>
+<li>内层对每个 <code>(wmIdx, wnIdx)</code> 子块执行 <code>BK</code> 次外积累加；完成全部 <code>K</code> 维归约后，写回阶段以步长 4 沿 <code>N</code> 维用 <code>float4</code> 执行 <code>LDG.E.128</code> 读旧 <code>C</code>、完成 <code>alpha * acc + beta * C</code> 更新并执行 <code>STG.E.128</code> 向量化写回。</li>
+</ul>
+</li>
+</ol>
+<h2 id="启动配置与编译期断言srcrunnercu">启动配置与编译期断言：<code>src/runner.cu</code></h2>
+<p>为了在编译阶段立即拦截违背向量化对齐或整除条件的非法配置，<code>src/runner.cu</code> 中的启动包装函数 <code>runSgemmAutotuned</code> 添加了 6 条 <code>static_assert</code> 约束，并保留了 RTX A6000 与 A100 两套调优结果：</p>
+<pre><code class="hljs language-cpp"><span class="hljs-function"><span class="hljs-type">void</span> <span class="hljs-title">runSgemmAutotuned</span><span class="hljs-params">(<span class="hljs-type">int</span> M, <span class="hljs-type">int</span> N, <span class="hljs-type">int</span> K, <span class="hljs-type">float</span> alpha, <span class="hljs-type">float</span> *A, <span class="hljs-type">float</span> *B,
+                       <span class="hljs-type">float</span> beta, <span class="hljs-type">float</span> *C)</span> </span>{
+  <span class="hljs-comment">// A100</span>
+  <span class="hljs-comment">// const uint K9_BK = 16;</span>
+  <span class="hljs-comment">// const uint K9_TM = 4;</span>
+  <span class="hljs-comment">// const uint K9_TN = 4;</span>
+  <span class="hljs-comment">// const uint K9_BM = 64;</span>
+  <span class="hljs-comment">// const uint K9_BN = 64;</span>
+  <span class="hljs-comment">// A6000</span>
+  <span class="hljs-type">const</span> uint K9_BK = <span class="hljs-number">16</span>;
+  <span class="hljs-type">const</span> uint K9_TM = <span class="hljs-number">8</span>;
+  <span class="hljs-type">const</span> uint K9_TN = <span class="hljs-number">8</span>;
+  <span class="hljs-type">const</span> uint K9_BM = <span class="hljs-number">128</span>;
+  <span class="hljs-type">const</span> uint K9_BN = <span class="hljs-number">128</span>;
+  <span class="hljs-function">dim3 <span class="hljs-title">blockDim</span><span class="hljs-params">(K9_NUM_THREADS)</span></span>;
+
+  <span class="hljs-keyword">static_assert</span>(
+      (K9_NUM_THREADS * <span class="hljs-number">4</span>) % K9_BK == <span class="hljs-number">0</span>,
+      <span class="hljs-string">&quot;NUM_THREADS*4 must be multiple of K9_BK to avoid quantization issues &quot;</span>
+      <span class="hljs-string">&quot;during GMEM-&gt;SMEM tiling (loading only parts of the final row of Bs &quot;</span>
+      <span class="hljs-string">&quot;during each iteraion)&quot;</span>);
+  <span class="hljs-keyword">static_assert</span>(
+      (K9_NUM_THREADS * <span class="hljs-number">4</span>) % K9_BN == <span class="hljs-number">0</span>,
+      <span class="hljs-string">&quot;NUM_THREADS*4 must be multiple of K9_BN to avoid quantization issues &quot;</span>
+      <span class="hljs-string">&quot;during GMEM-&gt;SMEM tiling (loading only parts of the final row of As &quot;</span>
+      <span class="hljs-string">&quot;during each iteration)&quot;</span>);
+  <span class="hljs-keyword">static_assert</span>(
+      K9_BN % (<span class="hljs-number">16</span> * K9_TN) == <span class="hljs-number">0</span>,
+      <span class="hljs-string">&quot;K9_BN must be a multiple of 16*K9_TN to avoid quantization effects&quot;</span>);
+  <span class="hljs-keyword">static_assert</span>(
+      K9_BM % (<span class="hljs-number">16</span> * K9_TM) == <span class="hljs-number">0</span>,
+      <span class="hljs-string">&quot;K9_BM must be a multiple of 16*K9_TM to avoid quantization effects&quot;</span>);
+  <span class="hljs-keyword">static_assert</span>((K9_BM * K9_BK) % (<span class="hljs-number">4</span> * K9_NUM_THREADS) == <span class="hljs-number">0</span>,
+                <span class="hljs-string">&quot;K9_BM*K9_BK must be a multiple of 4*256 to vectorize loads&quot;</span>);
+  <span class="hljs-keyword">static_assert</span>((K9_BN * K9_BK) % (<span class="hljs-number">4</span> * K9_NUM_THREADS) == <span class="hljs-number">0</span>,
+                <span class="hljs-string">&quot;K9_BN*K9_BK must be a multiple of 4*256 to vectorize loads&quot;</span>);
+
+  <span class="hljs-function">dim3 <span class="hljs-title">gridDim</span><span class="hljs-params">(CEIL_DIV(N, K9_BN), CEIL_DIV(M, K9_BM))</span></span>;
+  sgemmAutotuned&lt;K9_BM, K9_BN, K9_BK, K9_TM, K9_TN&gt;
+      &lt;&lt;&lt;gridDim, blockDim&gt;&gt;&gt;(M, N, K, alpha, A, B, beta, C);
+}
+</code></pre>
+<blockquote>
+<p>注：上游 <code>runner.cu</code> 前两条 <code>static_assert</code> 的报错提示文本中把 <code>As</code> 与 <code>Bs</code> 写反了——<code>(K9_NUM_THREADS * 4) % K9_BK == 0</code> 实际约束的是搬运 <code>As</code> 时的 <code>rowStrideA</code>，而 <code>(K9_NUM_THREADS * 4) % K9_BN == 0</code> 实际约束的是搬运 <code>Bs</code> 时的 <code>rowStrideB</code>，断言表达式本身完全正确。</p>
+</blockquote>
+<h2 id="完整自动化搜索脚本scriptskernel9autotunersh">完整自动化搜索脚本：<code>scripts/kernel_9_autotuner.sh</code></h2>
+<p>下面是仓库中用于执行网格搜索（Grid Search）的完整 Bash 调优脚本：</p>
+<pre><code class="hljs language-bash"><span class="hljs-meta">#!/usr/bin/env bash</span>
+
+<span class="hljs-built_in">set</span> -u
+
+<span class="hljs-comment"># Define the range of values for each parameter</span>
+BK_VALUES=(8 16 32 64)
+TM_VALUES=(4 8 16 32)
+TN_VALUES=(4 8 16 32)
+BM_VALUES=(64 128 256)
+BN_VALUES=(64 128 256)
+NUM_THREADS_VALUES=(256)
+
+<span class="hljs-built_in">cd</span> <span class="hljs-string">&quot;<span class="hljs-subst">$(dirname <span class="hljs-string">&quot;<span class="hljs-variable">$0</span>&quot;</span>)</span>&quot;</span>
+<span class="hljs-built_in">cd</span> <span class="hljs-string">&quot;../build&quot;</span>
+
+RUNNER=<span class="hljs-string">&quot;../src/runner.cu&quot;</span>
+KERNEL=<span class="hljs-string">&quot;../src/kernels/9_kernel_autotuned.cuh&quot;</span>
+OUTPUT=<span class="hljs-string">&quot;../benchmark_results/kernel_9_autotune_results.txt&quot;</span>
+
+<span class="hljs-comment"># Clear the output file</span>
+<span class="hljs-built_in">echo</span> <span class="hljs-string">&quot;&quot;</span> &gt; <span class="hljs-variable">$OUTPUT</span>
+
+<span class="hljs-comment"># Set GPU to use</span>
+<span class="hljs-built_in">export</span> DEVICE=<span class="hljs-string">&quot;2&quot;</span>
+
+TOTAL_CONFIGS=<span class="hljs-string">&quot;<span class="hljs-subst">$(( ${#NUM_THREADS_VALUES[@]} * ${#BK_VALUES[@]} * ${#TM_VALUES[@]} * ${#TN_VALUES[@]} * ${#BM_VALUES[@]} * ${#BN_VALUES[@]} )</span>)&quot;</span>
+CONFIG_NUM=0
+
+<span class="hljs-comment"># Loop through all combinations of parameters</span>
+<span class="hljs-keyword">for</span> bk <span class="hljs-keyword">in</span> <span class="hljs-variable">${BK_VALUES[@]}</span>; <span class="hljs-keyword">do</span>
+  <span class="hljs-keyword">for</span> tm <span class="hljs-keyword">in</span> <span class="hljs-variable">${TM_VALUES[@]}</span>; <span class="hljs-keyword">do</span>
+    <span class="hljs-keyword">for</span> tn <span class="hljs-keyword">in</span> <span class="hljs-variable">${TN_VALUES[@]}</span>; <span class="hljs-keyword">do</span>
+      <span class="hljs-keyword">for</span> bm <span class="hljs-keyword">in</span> <span class="hljs-variable">${BM_VALUES[@]}</span>; <span class="hljs-keyword">do</span>
+        <span class="hljs-keyword">for</span> bn <span class="hljs-keyword">in</span> <span class="hljs-variable">${BN_VALUES[@]}</span>; <span class="hljs-keyword">do</span>
+          <span class="hljs-keyword">for</span> nt <span class="hljs-keyword">in</span> <span class="hljs-variable">${NUM_THREADS_VALUES[@]}</span>; <span class="hljs-keyword">do</span>
+            <span class="hljs-built_in">echo</span> <span class="hljs-string">&quot;&quot;</span>
+            CONFIG_NUM=$(( <span class="hljs-variable">$CONFIG_NUM</span> + <span class="hljs-number">1</span> ))
+
+            <span class="hljs-comment"># skip configurations that don&#x27;t fullfil preconditions</span>
+            config=<span class="hljs-string">&quot;BK=<span class="hljs-variable">$bk</span> TM=<span class="hljs-variable">$tm</span> TN=<span class="hljs-variable">$tn</span> BM=<span class="hljs-variable">$bm</span> BN=<span class="hljs-variable">$bn</span> NT=<span class="hljs-variable">$nt</span>&quot;</span>
+            <span class="hljs-keyword">if</span> [[ $(( (<span class="hljs-variable">$nt</span> * <span class="hljs-number">4</span>) % bk )) -ne 0 ]]; <span class="hljs-keyword">then</span>
+              <span class="hljs-built_in">echo</span> <span class="hljs-string">&quot;VECTORIZE: Skipping <span class="hljs-variable">$config</span> because (NUM_THREADS * 4) % BK = <span class="hljs-subst">$(( ($nt * 4)</span> % bk )) != 0))&quot;</span>
+              <span class="hljs-built_in">continue</span>
+            <span class="hljs-keyword">fi</span>
+            <span class="hljs-keyword">if</span> [[ $(( (<span class="hljs-variable">$nt</span> * <span class="hljs-number">4</span>) % bn )) -ne 0 ]]; <span class="hljs-keyword">then</span>
+              <span class="hljs-built_in">echo</span> <span class="hljs-string">&quot;VECTORIZE: Skipping <span class="hljs-variable">$config</span> because (NUM_THREADS * 4) % BN = <span class="hljs-subst">$(( ($nt * 4)</span> % bn )) != 0))&quot;</span>
+              <span class="hljs-built_in">continue</span>
+            <span class="hljs-keyword">fi</span>
+            <span class="hljs-keyword">if</span> [[ $(( <span class="hljs-variable">$bn</span> % (<span class="hljs-number">16</span> * <span class="hljs-variable">$tn</span> ) )) -ne 0 ]]; <span class="hljs-keyword">then</span>
+              <span class="hljs-built_in">echo</span> <span class="hljs-string">&quot;QUANTIZATION: Skipping <span class="hljs-variable">$config</span> because BN % (16 * TN) = <span class="hljs-subst">$(( $bn % (16 * $tn )</span> )) != 0))&quot;</span>
+              <span class="hljs-built_in">continue</span>
+            <span class="hljs-keyword">fi</span>
+            <span class="hljs-keyword">if</span> [[ $(( <span class="hljs-variable">$bm</span> % (<span class="hljs-number">16</span> * <span class="hljs-variable">$tm</span> ) )) -ne 0 ]]; <span class="hljs-keyword">then</span>
+              <span class="hljs-built_in">echo</span> <span class="hljs-string">&quot;QUANTIZATION: Skipping <span class="hljs-variable">$config</span> because BM % (16 * TM) = <span class="hljs-subst">$(( $bm % (16 * $tm )</span> )) != 0))&quot;</span>
+              <span class="hljs-built_in">continue</span>
+            <span class="hljs-keyword">fi</span>
+            <span class="hljs-keyword">if</span> [[ $(( (<span class="hljs-variable">$bm</span> * <span class="hljs-variable">$bk</span>) % ( <span class="hljs-number">4</span> * <span class="hljs-variable">$nt</span> ) )) -ne 0 ]]; <span class="hljs-keyword">then</span>
+              <span class="hljs-built_in">echo</span> <span class="hljs-string">&quot;VECTORIZE: Skipping <span class="hljs-variable">$config</span> because (BM * BK) % (4 * NUM_THREADS) = <span class="hljs-subst">$(( ($bm * $bk)</span> % ( 4 * 256 ) )) != 0))&quot;</span>
+              <span class="hljs-built_in">continue</span>
+            <span class="hljs-keyword">fi</span>
+            <span class="hljs-keyword">if</span> [[ $(( (<span class="hljs-variable">$bn</span> * <span class="hljs-variable">$bk</span>) % ( <span class="hljs-number">4</span> * <span class="hljs-variable">$nt</span> ) )) -ne 0 ]]; <span class="hljs-keyword">then</span>
+              <span class="hljs-built_in">echo</span> <span class="hljs-string">&quot;VECTORIZE: Skipping <span class="hljs-variable">$config</span> because (BN * BK) % (4 * NUM_THREADS) = <span class="hljs-subst">$(( ($bn * $bk)</span> % ( 4 * 256 ) )) != 0))&quot;</span>
+              <span class="hljs-built_in">continue</span>
+            <span class="hljs-keyword">fi</span>
+
+            <span class="hljs-comment"># Update the parameters in the source code</span>
+            sed -i <span class="hljs-string">&quot;s/const uint K9_BK = .*/const uint K9_BK = <span class="hljs-variable">$bk</span>;/&quot;</span> <span class="hljs-variable">$RUNNER</span>
+            sed -i <span class="hljs-string">&quot;s/const uint K9_TM = .*/const uint K9_TM = <span class="hljs-variable">$tm</span>;/&quot;</span> <span class="hljs-variable">$RUNNER</span>
+            sed -i <span class="hljs-string">&quot;s/const uint K9_TN = .*/const uint K9_TN = <span class="hljs-variable">$tn</span>;/&quot;</span> <span class="hljs-variable">$RUNNER</span>
+            sed -i <span class="hljs-string">&quot;s/const uint K9_BM = .*/const uint K9_BM = <span class="hljs-variable">$bm</span>;/&quot;</span> <span class="hljs-variable">$RUNNER</span>
+            sed -i <span class="hljs-string">&quot;s/const uint K9_BN = .*/const uint K9_BN = <span class="hljs-variable">$bn</span>;/&quot;</span> <span class="hljs-variable">$RUNNER</span>
+            sed -i <span class="hljs-string">&quot;s/const int K9_NUM_THREADS = .*/const int K9_NUM_THREADS = <span class="hljs-variable">$nt</span>;/&quot;</span> <span class="hljs-variable">$KERNEL</span>
+            
+            <span class="hljs-comment"># Rebuild the program</span>
+            make 
+
+            <span class="hljs-built_in">echo</span> <span class="hljs-string">&quot;(<span class="hljs-variable">$CONFIG_NUM</span>/<span class="hljs-variable">$TOTAL_CONFIGS</span>): BK=<span class="hljs-variable">$bk</span> TM=<span class="hljs-variable">$tm</span> TN=<span class="hljs-variable">$tn</span> BM=<span class="hljs-variable">$bm</span> BN=<span class="hljs-variable">$bn</span> NUM_THREADS=<span class="hljs-variable">$nt</span>&quot;</span> |&amp; <span class="hljs-built_in">tee</span> -a <span class="hljs-variable">$OUTPUT</span>
+            <span class="hljs-comment"># Run the benchmark and get the result</span>
+            <span class="hljs-comment"># Kill the program after 4 seconds if it doesn&#x27;t finish</span>
+            <span class="hljs-built_in">timeout</span> -v 4 ./sgemm 9 | <span class="hljs-built_in">tee</span> -a <span class="hljs-variable">$OUTPUT</span>
+          <span class="hljs-keyword">done</span>
+        <span class="hljs-keyword">done</span>
+      <span class="hljs-keyword">done</span>
+    <span class="hljs-keyword">done</span>
+  <span class="hljs-keyword">done</span>
+<span class="hljs-keyword">done</span>
+</code></pre>
+<h3 id="脚本工作流拆解">脚本工作流拆解</h3>
+<ol>
+<li><strong>笛卡尔积空间与前置剪枝</strong>：
+<ul>
+<li>脚本定义的原始参数网格规模为 $4 \times 4 \times 4 \times 3 \times 3 \times 1 = 576$ 组配置（当早期实验同时扫描多种 <code>NUM_THREADS</code> 如 <code>{128, 256, 512}</code> 时，合法配置约在 400 组量级；在最终提交的固定 <code>NUM_THREADS=(256)</code> 版本中，经 6 条 <code>VECTORIZE</code> / <code>QUANTIZATION</code> 规则剪枝后剩余 <strong>133 组</strong>合法配置）。</li>
+<li>这 6 条 <code>if</code> 过滤条件与 <code>runner.cu</code> 中的 6 条 <code>static_assert</code> 一一对应，确保进入编译环节的参数不会因整除失败而在 <code>make</code> 阶段报错浪费时间。</li>
+</ul>
+</li>
+<li><strong>源码原地替换与增量编译</strong>：
+<ul>
+<li>由于 <code>BM/BN/BK/TM/TN</code> 全部是 C++ 编译期模板实参（<code>template &lt;const int ...&gt;</code>），脚本通过 <code>sed -i</code> 直接改写 <code>runner.cu</code> 与 <code>9_kernel_autotuned.cuh</code> 中的常量定义，再调用 <code>make</code> 仅重新编译受影响的翻译单元。</li>
+</ul>
+</li>
+<li><strong>超时熔断保护（<code>timeout -v 4 ./sgemm 9</code>）</strong>：
+<ul>
+<li>某些通过了语法整除检查的配置（例如 <code>BM=BN=256</code>）会导致单线程累加器数量达到 $256$ 个，直接突破每线程 255 寄存器的硬件上限并引发严重的本地内存溢出（Register Spilling），或者在共享内存超限时失败。设置 4 秒超时机制可以自动终止极端低效的配置，保证整轮自动调优顺利完成。</li>
+</ul>
+</li>
+</ol>
+<h2 id="性能基准与跨-gpu-架构对比">性能基准与跨 GPU 架构对比</h2>
+<div class="table-wrap"><table>
+<thead>
+<tr>
+<th style="text-align:left">GPU 型号</th>
+<th style="text-align:left">Kernel / 参数配置</th>
+<th style="text-align:right">实测吞吐量</th>
+<th style="text-align:right">相对该卡 cuBLAS 比例</th>
+<th style="text-align:left">备注</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td style="text-align:left"><strong>RTX A6000 (GA102, SM 8.6)</strong></td>
+<td style="text-align:left">K6 默认 (<code>BM=BN=128, BK=8, TM=TN=8</code>)</td>
+<td style="text-align:right">18,237.3 GFLOP/s</td>
+<td style="text-align:right">78.4%</td>
+<td style="text-align:left">向量化与 <code>As</code> 转置基线</td>
+</tr>
+<tr>
+<td style="text-align:left"><strong>RTX A6000 (GA102, SM 8.6)</strong></td>
+<td style="text-align:left"><strong>K9 最优 (<code>BM=BN=128, BK=16, TM=TN=8</code>)</strong></td>
+<td style="text-align:right"><strong>19,721.0 GFLOP/s</strong></td>
+<td style="text-align:right"><strong>84.8%</strong></td>
+<td style="text-align:left"><code>BK</code> 翻倍带来 +8.1% 基准提升</td>
+</tr>
+<tr>
+<td style="text-align:left"><strong>RTX A6000 (GA102, SM 8.6)</strong></td>
+<td style="text-align:left">cuBLAS FP32 参考</td>
+<td style="text-align:right">23,249.6 GFLOP/s</td>
+<td style="text-align:right">100.0%</td>
+<td style="text-align:left">4096×4096×4096 矩阵基线</td>
+</tr>
+<tr>
+<td style="text-align:left"><strong>A100 SMX4 40GB (GA100, SM 8.0)</strong></td>
+<td style="text-align:left">A6000 最优配置 (<code>BM=BN=128, BK=16, TM=TN=8</code>)</td>
+<td style="text-align:right">12.0 TFLOP/s</td>
+<td style="text-align:right">81.6%</td>
+<td style="text-align:left">跨卡直接迁移存在 6% 性能损失</td>
+</tr>
+<tr>
+<td style="text-align:left"><strong>A100 SMX4 40GB (GA100, SM 8.0)</strong></td>
+<td style="text-align:left"><strong>A100 最优 (<code>BM=BN=64, BK=16, TM=TN=4</code>)</strong></td>
+<td style="text-align:right"><strong>12.6 TFLOP/s</strong></td>
+<td style="text-align:right"><strong>85.7%</strong></td>
+<td style="text-align:left">更小分块换取更高占用率</td>
+</tr>
+<tr>
+<td style="text-align:left"><strong>A100 SMX4 40GB (GA100, SM 8.0)</strong></td>
+<td style="text-align:left">cuBLAS FP32 参考</td>
+<td style="text-align:right">14.7 TFLOP/s</td>
+<td style="text-align:right">100.0%</td>
+<td style="text-align:left">A100 标称 FP32 峰值 19.5 TFLOP/s</td>
+</tr>
+</tbody>
+</table></div>
+</article>
+      <section class="endnotes-section" id="footnotes"><h2>本节注释</h2><ol><li id="fn-1">我跳过了 Kernel 7 和 Kernel 8，这两个内核是我此前探索如何最佳消除共享内存 Bank Conflict（存储体冲突）时编写的。它们确实消除了冲突，但整体运行速度反而更慢，因此此处不再展开。 <a class="fn-back" href="#fnref-1">↩ 返回正文</a></li><li id="fn-2">一个不合理配置的例子：我希望将所有 SMEM 加载都向量化，因此 <code>BM * BK</code>（即 <code>As</code> 的元素总数）必须能被 <code>4 * NUM_THREADS</code> 整除——因为在 GMEM 到 SMEM 的加载循环的每一次迭代中，Block 内的每个线程都会发起一次 4 路宽（128-bit）的向量化加载。 <a class="fn-back" href="#fnref-2">↩ 返回正文</a></li><li id="fn-3">我猜这就是为什么像 Triton 这样的编译器会内置自动调优（Autotuning）例程。我也很好奇 cuBLAS 内部是如何处理的——他们很可能在 cuBLAS 二进制文件里内置了一张预计算好的映射表，将 <code>{GPU 型号, 矩阵尺寸, 数据类型, ...}</code> 直接映射到最优的 GEMM 实现。 <a class="fn-back" href="#fnref-3">↩ 返回正文</a></li><li id="fn-4">A100 的 FP32 算力低于 A6000，这也是其绝对 FLOP/s 数值偏低的原因（cuBLAS 在 A100 上的 FP32 SGEMM 达到 14.7 TFLOP/s）。NVIDIA 官方标称 A100 的 FP32 峰值为 19.5 TFLOP/s，而 A6000 为 38.7 TFLOP/s。 <a class="fn-back" href="#fnref-4">↩ 返回正文</a></li><li id="fn-5">我确信，只要有足够的时间、足够底层的硬件性能计数器（Performance Counters）访问权限，再加上和 NVIDIA 工程师面对面交流的机会，我终究能把背后的原因彻底弄明白。怀着“计算机归根结底是可以被理解的”这样一种坚定信念，是一件好事。 <a class="fn-back" href="#fnref-5">↩ 返回正文</a></li></ol></section>
+      <nav class="chapter-pager" aria-label="章节导航">
+        <a class="pager-card prev" href="../k7-k8-bank-conflicts/"><span class="pager-dir">← 上一章 (Part 7)</span><span class="pager-title">K7–K8：Bank Conflict 实测</span></a>
+        <a class="pager-card next" href="../k10-warptiling/"><span class="pager-dir">下一章 (Part 9) →</span><span class="pager-title">K10：Warptiling 三级分块</span></a>
+      </nav>
+    </main>
+    <aside class="toc-sidebar" aria-label="本页目录"><div class="toc-title">本页目录</div><ul class="toc-list"><li class="toc-h2"><a href="#kernel-9自动调优autotuning1注-1-我跳过了-kernel-7-和-kernel-8这两个内核是我此前探索如何最佳消除共享内存-bank-conflict存储体冲突时编写的它们确实消除了冲突但整体运行速度反而更慢因此此处不再展开">Kernel 9：自动调优（Autotuning）[1][注 1] 我跳过了 Kernel 7 和 Kernel 8，这两个内核是我此前探索如何最佳消除共享内存 Bank Conflict（存储体冲突）时编写的。它们确实消除了冲突，但整体运行速度反而更慢，因此此处不再展开。</a></li><li class="toc-h2"><a href="#完整源码srckernels9kernelautotunedcuh">完整源码：src/kernels/9_kernel_autotuned.cuh</a></li><li class="toc-h3"><a href="#核心代码逐段解析">核心代码逐段解析</a></li><li class="toc-h2"><a href="#启动配置与编译期断言srcrunnercu">启动配置与编译期断言：src/runner.cu</a></li><li class="toc-h2"><a href="#完整自动化搜索脚本scriptskernel9autotunersh">完整自动化搜索脚本：scripts/kernel_9_autotuner.sh</a></li><li class="toc-h3"><a href="#脚本工作流拆解">脚本工作流拆解</a></li><li class="toc-h2"><a href="#性能基准与跨-gpu-架构对比">性能基准与跨 GPU 架构对比</a></li></ul></aside>
+  </div>
+  <div class="lightbox" id="imgLightbox" hidden><img id="lightboxImg" src="" alt="" /></div>
+  <script src="../assets/app.js"></script>
+  
+</body>
+</html>

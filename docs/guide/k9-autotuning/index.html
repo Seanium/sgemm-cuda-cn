@@ -1,0 +1,490 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Kernel 9：CUDA 模板参数化与自动化超参搜索（Autotuning） · 交互精学版 · SGEMM_CUDA</title>
+  <meta name="description" content="19,721 GFLOP/s（84.8% cuBLAS）：BM/BN/BK/TM/TN 搜索空间、寄存器溢出边界与搜索脚本" />
+  <link rel="stylesheet" href="../../assets/styles.css" />
+  <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/highlight.js@11.10.0/styles/github-dark.min.css" />
+  <script>
+    window.MathJax = {
+      tex: { inlineMath: [['$', '$'], ['\\(', '\\)']], displayMath: [['$$', '$$'], ['\\[', '\\]']], processEscapes: true, tags: 'ams' },
+      options: { skipHtmlTags: ['script', 'noscript', 'style', 'textarea', 'pre', 'code'] }
+    };
+  </script>
+  <script id="MathJax-script" async src="https://cdn.jsdelivr.net/npm/mathjax@3/es5/tex-mml-chtml.js"></script>
+</head>
+<body>
+  <div class="progress-bar" id="readProgress"></div>
+  <header class="site-header">
+    <div class="header-left">
+      <button type="button" class="menu-btn" id="menuToggle" aria-label="打开章节目录">☰</button>
+      <a class="brand" href="../index.html">SGEMM_CUDA<span>交互精学版</span></a>
+    </div>
+    <div class="header-right">
+      <nav class="version-switch" aria-label="切换阅读版本">
+        <a href="./" class="active">交互精学版</a>
+        <a href="../../k9-autotuning/" class="">完整译文版</a>
+      </nav>
+      <a class="icon-btn" href="https://siboehm.com/articles/22/CUDA-MMM" target="_blank" rel="noopener">原著 Worklog ↗</a>
+      <a class="icon-btn" href="https://github.com/Seanium/sgemm-cuda-cn" target="_blank" rel="noopener" aria-label="GitHub 仓库" title="查看 GitHub 仓库">
+        <svg viewBox="0 0 16 16" width="16" height="16" fill="currentColor" aria-hidden="true"><path d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27.68 0 1.36.09 2 .27 1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.013 8.013 0 0016 8c0-4.42-3.58-8-8-8z"/></svg>
+      </a>
+      <button type="button" class="icon-btn" id="themeToggle">☾ 深色</button>
+    </div>
+  </header>
+  <div class="sidebar-backdrop" id="sidebarBackdrop" hidden></div>
+  <div class="page-shell">
+    <aside class="sidebar" id="sidebarNav" aria-label="全书章节导航"><div class="sidebar-group-title">基线与内存优化</div>
+<a class="nav-link" href="../index.html"><span class="nav-part">P0</span><span>总览与基准测试全景</span></a>
+<a class="nav-link" href="../k1-naive/"><span class="nav-part">P1</span><span>K1：朴素实现与理论下界</span></a>
+<a class="nav-link" href="../k2-coalescing/"><span class="nav-part">P2</span><span>K2：Global Memory 合并</span></a>
+<a class="nav-link" href="../k3-smem-blocking/"><span class="nav-part">P3</span><span>K3：共享内存分块缓存</span></a>
+<div class="sidebar-group-title">分块与向量化</div>
+<a class="nav-link" href="../k4-1d-blocktiling/"><span class="nav-part">P4</span><span>K4：1D Blocktiling</span></a>
+<a class="nav-link" href="../k5-2d-blocktiling/"><span class="nav-part">P5</span><span>K5：2D Blocktiling</span></a>
+<a class="nav-link" href="../k6-vectorize/"><span class="nav-part">P6</span><span>K6：float4 向量化与转置</span></a>
+<div class="sidebar-group-title">进阶调优与前沿</div>
+<a class="nav-link" href="../k7-k8-bank-conflicts/"><span class="nav-part">P7</span><span>K7–K8：Bank Conflict 实测</span></a>
+<a class="nav-link active" href="../k9-autotuning/"><span class="nav-part">P8</span><span>K9：模板化自动调优</span></a>
+<a class="nav-link" href="../k10-warptiling/"><span class="nav-part">P9</span><span>K10：Warptiling 三级分块</span></a>
+<a class="nav-link" href="../k11-k12-double-buffering/"><span class="nav-part">P10</span><span>K11–K12：双缓冲与前沿延伸</span></a></aside>
+    <main class="article-wrap">
+      <header class="chapter-header">
+        <div class="chapter-kicker">Part 8 · 交互精学版</div>
+        <h1 class="chapter-title">Kernel 9：CUDA 模板参数化与自动化超参搜索（Autotuning）</h1>
+        <p class="chapter-subtitle">19,721 GFLOP/s（84.8% cuBLAS）：BM/BN/BK/TM/TN 搜索空间、寄存器溢出边界与搜索脚本</p>
+        <div class="chapter-meta">
+          <span>原著：<a href="https://github.com/siboehm/SGEMM_CUDA" target="_blank" rel="noopener">siboehm/SGEMM_CUDA ↗</a></span>
+          <span>·</span>
+          <a href="../../k9-autotuning/">切换至完整译文版 →</a>
+        </div>
+      </header>
+      <article class="prose"><p>在 Kernel 1–6 中，每一次性能跃迁都来自引入新的硬件级优化机制；而 Kernel 9 揭示了 GPU 高性能算子开发的另一条核心规律：<strong>同一套微架构代码骨架，在不同分块几何尺寸下，会在 L1/L2 合并效率、SM 占用率（Occupancy）、寄存器溢出（Register Spilling）与同步开销之间呈现高度非线性的权衡曲线</strong>。通过将分块参数全面模板化并自动化搜索，Kernel 9 在未改动核心算法思路的前提下，将 RTX A6000 的 FP32 SGEMM 性能从 <strong>18.24 TFLOP/s（78.4% cuBLAS）</strong> 推升至 <strong>19.72 TFLOP/s（84.8% cuBLAS）</strong>。</p>
+<h2 id="1-架构重构为何必须把线程数与分块尺寸解耦">1. 架构重构：为何必须把线程数与分块尺寸解耦？</h2>
+<p>在 Kernel 5 和 Kernel 6 中，每个 Thread Block 的线程总数由分块参数硬性决定：</p>
+<p>\[
+N_{\text{threads}}^{\text{K6}} = \frac{BM \times BN}{TM \times TN}
+\]</p>
+<p>当参数固定在 <code>BM=BN=128, TM=TN=8</code> 时，该公式恰好给出 $(128 \times 128) / (8 \times 8) = 256$ 个线程（8 个 Warp）。但一旦打开模板搜索空间，这种强耦合会立刻触发两类硬件失效边界：</p>
+<div class="table-wrap"><table>
+<thead>
+<tr>
+<th style="text-align:left">参数场景</th>
+<th style="text-align:center">K6 耦合线程数 $\frac{BM \cdot BN}{TM \cdot TN}$</th>
+<th style="text-align:left">触发的硬件失效问题</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td style="text-align:left"><code>BM=BN=256, TM=TN=4</code></td>
+<td style="text-align:center"><strong>4,096 线程</strong></td>
+<td style="text-align:left">超过 CUDA 单 Block 最大 <strong>1,024 线程</strong> 硬件上限，Kernel 启动直接报错 <code>cudaErrorInvalidConfiguration</code></td>
+</tr>
+<tr>
+<td style="text-align:left"><code>BM=BN=128, TM=TN=4</code></td>
+<td style="text-align:center"><strong>1,024 线程</strong></td>
+<td style="text-align:left">单 SM 在 GA102 上限为 1,536 线程，导致仅能驻留 1 个 Block/SM，且单线程可用寄存器上限被硬压至 $65536 / 1024 = 64$ 个</td>
+</tr>
+<tr>
+<td style="text-align:left"><code>BM=BN=64, TM=TN=8</code></td>
+<td style="text-align:center"><strong>64 线程（2 Warps）</strong></td>
+<td style="text-align:left">GA102 每个 SM 有 <strong>4 个 Warp Scheduler</strong>，单个 Block 仅 2 个 Warp 会导致一半发射槽空转</td>
+</tr>
+</tbody>
+</table></div>
+<h3 id="k9-的解耦方案固定-k9numthreads-256-子块迭代wmiter-wniter">K9 的解耦方案：固定 <code>K9_NUM_THREADS = 256</code> + 子块迭代（<code>WMITER × WNITER</code>）</h3>
+<p>Kernel 9 在 <code>9_kernel_autotuned.cuh</code> 中将每个 Block 的线程数固定为 <code>K9_NUM_THREADS = 256</code>（8 个 Warp），并将其组织为一个恒定的 <strong>$16 \times 16$ 二维线程阵列</strong>：</p>
+<pre><code class="hljs language-cpp"><span class="hljs-keyword">constexpr</span> <span class="hljs-type">int</span> WM = TM * <span class="hljs-number">16</span>;          <span class="hljs-comment">// 单轮子块覆盖的行数</span>
+<span class="hljs-keyword">constexpr</span> <span class="hljs-type">int</span> WN = TN * <span class="hljs-number">16</span>;          <span class="hljs-comment">// 单轮子块覆盖的列数</span>
+<span class="hljs-keyword">constexpr</span> <span class="hljs-type">int</span> WMITER = <span class="hljs-built_in">CEIL_DIV</span>(BM, WM); <span class="hljs-comment">// 行方向需要迭代的子块轮数</span>
+<span class="hljs-keyword">constexpr</span> <span class="hljs-type">int</span> WNITER = <span class="hljs-built_in">CEIL_DIV</span>(BN, WN); <span class="hljs-comment">// 列方向需要迭代的子块轮数</span>
+
+<span class="hljs-type">const</span> <span class="hljs-type">int</span> threadCol = threadIdx.x % (WN / TN); <span class="hljs-comment">// 恒等于 threadIdx.x % 16</span>
+<span class="hljs-type">const</span> <span class="hljs-type">int</span> threadRow = threadIdx.x / (WN / TN); <span class="hljs-comment">// 恒等于 threadIdx.x / 16</span>
+</code></pre>
+<div class="callout"><p><strong>关键源码辨析：K9 中的 <code>WM / WN</code> 并非真正的 Warp Tiling</strong></p>
+<p>虽然上游源码注释把 <code>WM</code>、<code>WN</code> 称作 “size of warptile”，但请仔细核对几何映射：<code>WM × WN = (16 · TM) × (16 · TN)</code> 是由 <strong>全部 256 个线程（8 个 Warp）</strong> 协同计算的一个 Block 子块（Sub-Block Pass），而不是单个 32 线程 Warp 的私有分块。由于 <code>threadCol = threadIdx.x % 16</code>，每个 32 线程 Warp 横跨了 2 整行 × 16 列线程（覆盖宽度为整个 <code>WN</code>）。真正将 32 线程 Warp 映射为紧凑二维局部块以压缩 SMEM 读取与指令发射压力的 <strong>Warptiling</strong> 将在下一章 Kernel 10 中实现。</p>
+</div>
+<h3 id="k6-与-k9-结构对比">K6 与 K9 结构对比</h3>
+<div class="table-wrap"><table>
+<thead>
+<tr>
+<th style="text-align:left">维度</th>
+<th style="text-align:left">Kernel 6（固定向量化）</th>
+<th style="text-align:left">Kernel 9（参数化自动调优）</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td style="text-align:left"><strong>每 Block 线程数</strong></td>
+<td style="text-align:left">耦合公式 $(BM \cdot BN) / (TM \cdot TN)$</td>
+<td style="text-align:left">解耦固定 <code>K9_NUM_THREADS = 256</code>（8 Warps）</td>
+</tr>
+<tr>
+<td style="text-align:left"><strong>编译器寄存器提示</strong></td>
+<td style="text-align:left">无 <code>__launch_bounds__</code></td>
+<td style="text-align:left"><code>__launch_bounds__(K9_NUM_THREADS)</code></td>
+</tr>
+<tr>
+<td style="text-align:left"><strong>GMEM → SMEM 搬运</strong></td>
+<td style="text-align:left">默认单次加载（<code>BM*BK == 4*threads</code>）</td>
+<td style="text-align:left">基于 <code>rowStrideA</code> / <code>rowStrideB</code> 的多轮 <code>float4</code> 循环</td>
+</tr>
+<tr>
+<td style="text-align:left"><strong>输出累加阵列尺寸</strong></td>
+<td style="text-align:left"><code>threadResults[TM * TN]</code></td>
+<td style="text-align:left"><code>threadResults[WMITER * WNITER * TM * TN]</code></td>
+</tr>
+<tr>
+<td style="text-align:left"><strong>RTX A6000 最优配置</strong></td>
+<td style="text-align:left"><code>BM=BN=128, BK=8, TM=TN=8</code></td>
+<td style="text-align:left"><code>BM=BN=128, BK=16, TM=TN=8</code></td>
+</tr>
+<tr>
+<td style="text-align:left"><strong>RTX A6000 实测性能</strong></td>
+<td style="text-align:left">18,237.3 GFLOP/s（78.4% cuBLAS）</td>
+<td style="text-align:left"><strong>19,721.0 GFLOP/s（84.8% cuBLAS，+8.1%）</strong></td>
+</tr>
+</tbody>
+</table></div>
+<h2 id="2-六维参数搜索空间与-6-条剪枝约束推导">2. 六维参数搜索空间与 6 条剪枝约束推导</h2>
+<p><code>scripts/kernel_9_autotuner.sh</code> 定义的 6 维搜索网格为：</p>
+<ul>
+<li><code>BM ∈ {64, 128, 256}</code>、<code>BN ∈ {64, 128, 256}</code>：决定从 GMEM 缓存到 SMEM 的输出块面积，直接控制 <strong>GMEM 算术强度</strong>。</li>
+<li><code>BK ∈ {8, 16, 32, 64}</code>：决定沿归约维 $K$ 每次搬运的面板厚度，影响 SMEM 容量、<code>LDG.E.128</code> 行合并粒度以及 <code>__syncthreads()</code> 同步频次。</li>
+<li><code>TM ∈ {4, 8, 16, 32}</code>、<code>TN ∈ {4, 8, 16, 32}</code>：决定单次外积子块在寄存器中的暂存向量宽度 <code>regM[TM]</code> 与 <code>regN[TN]</code>。</li>
+<li><code>K9_NUM_THREADS ∈ {256}</code>：固定 Block 并发度为 8 个 Warp。</li>
+</ul>
+<p>原始笛卡尔积共有 $3 \times 3 \times 4 \times 4 \times 4 \times 1 = 576$ 种组合。但内核代码为了<strong>零分支（无边界 <code>if</code> 判断）+ 100% 128-bit <code>float4</code> 向量化搬运</strong>，在 <code>runner.cu</code>（<code>static_assert</code>）与 <code>kernel_9_autotuner.sh</code> 中施加了 <strong>6 条数学前置约束</strong>：</p>
+<div class="table-wrap"><table>
+<thead>
+<tr>
+<th style="text-align:center">约束编号</th>
+<th style="text-align:left">约束表达式</th>
+<th style="text-align:center">类别</th>
+<th style="text-align:left">硬件与代码根因</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td style="text-align:center">①</td>
+<td style="text-align:left">$(N_T \times 4) \bmod BK = 0$</td>
+<td style="text-align:center"><code>VECTORIZE</code></td>
+<td style="text-align:left"><code>rowStrideA = (N_T * 4) / BK</code> 必须为整数，保证 <code>As</code> 加载循环每轮搬运完整整数行，不在行中截断</td>
+</tr>
+<tr>
+<td style="text-align:center">②</td>
+<td style="text-align:left">$(N_T \times 4) \bmod BN = 0$</td>
+<td style="text-align:center"><code>VECTORIZE</code></td>
+<td style="text-align:left"><code>rowStrideB = (N_T * 4) / BN</code> 必须为整数，保证 <code>Bs</code> 加载循环每轮搬运完整整数行</td>
+</tr>
+<tr>
+<td style="text-align:center">③</td>
+<td style="text-align:left">$BN \bmod (16 \cdot TN) = 0$</td>
+<td style="text-align:center"><code>QUANTIZATION</code></td>
+<td style="text-align:left">保证 <code>WNITER = BN / WN</code> 无余数，避免末轮子块越界写 <code>C</code> 或浪费线程</td>
+</tr>
+<tr>
+<td style="text-align:center">④</td>
+<td style="text-align:left">$BM \bmod (16 \cdot TM) = 0$</td>
+<td style="text-align:center"><code>QUANTIZATION</code></td>
+<td style="text-align:left">保证 <code>WMITER = BM / WM</code> 无余数，避免行方向尾部量化空转</td>
+</tr>
+<tr>
+<td style="text-align:center">⑤</td>
+<td style="text-align:left">$(BM \cdot BK) \bmod (4 \cdot N_T) = 0$</td>
+<td style="text-align:center"><code>VECTORIZE</code></td>
+<td style="text-align:left">保证 <code>BM</code> 是 <code>rowStrideA</code> 的整数倍；若 $BM \cdot BK < 1024$（如 <code>BM=64, BK=8</code>），循环条件 <code>offset + rowStrideA &lt;= BM</code> 甚至一次都不执行！</td>
+</tr>
+<tr>
+<td style="text-align:center">⑥</td>
+<td style="text-align:left">$(BN \cdot BK) \bmod (4 \cdot N_T) = 0$</td>
+<td style="text-align:center"><code>VECTORIZE</code></td>
+<td style="text-align:left">对称要求 <code>BN * BK</code> 是单轮 256 线程 <code>float4</code> 总搬运量（1,024 floats）的整数倍</td>
+</tr>
+</tbody>
+</table></div>
+<details class="problem-details"><summary>自测推导：手算 576 → 133 组有效配置的精确剪枝过程</summary><div class="details-body"><p>已知 $N_T = 256$，故 $4 \cdot N_T = 1024$：</p>
+<ol>
+<li><strong>检查约束 ① 与 ②</strong>：由于 $BK \in \{8, 16, 32, 64\}$ 与 $BN \in \{64, 128, 256\}$ 全部是 $1024$ 的约数，约束 ①、② 对当前网格 100% 满足。</li>
+<li><strong>检查约束 ③（<code>BN % (16 * TN) == 0</code>）</strong>：
+<ul>
+<li><code>BN = 64</code>：$16 \cdot TN \mid 64 \implies TN \in \{4\}$（1 种）</li>
+<li><code>BN = 128</code>：$16 \cdot TN \mid 128 \implies TN \in \{4, 8\}$（2 种）</li>
+<li><code>BN = 256</code>：$16 \cdot TN \mid 256 \implies TN \in \{4, 8, 16\}$（3 种）</li>
+<li>注意 <code>TN = 32</code> 对应 $16 \times 32 = 512 > 256$，在全部配置中被淘汰。合法 <code>(BN, TN)</code> 对共计 $1 + 2 + 3 = 6$ 组。</li>
+</ul>
+</li>
+<li><strong>检查约束 ④（<code>BM % (16 * TM) == 0</code>）</strong>：完全对称，合法 <code>(BM, TM)</code> 对同样为 $6$ 组。因此合法的 <code>(BM, TM, BN, TN)</code> 组合共有 $6 \times 6 = 36$ 组。</li>
+<li><strong>检查约束 ⑤、⑥（<code>BM * BK % 1024 == 0</code> 且 <code>BN * BK % 1024 == 0</code>）</strong>：
+<ul>
+<li>当 <code>BK = 8</code> 时，要求 $BM \ge 128$ 且 $BN \ge 128$（因为 $64 \times 8 = 512 < 1024$）。淘汰 <code>BM = 64</code> 后，合法 <code>(BM, TM)</code> 剩 $2 + 3 = 5$ 组；对称地合法 <code>(BN, TN)</code> 剩 $5$ 组，合计 $5 \times 5 = 25$ 组。</li>
+<li>当 <code>BK ∈ {16, 32, 64}</code>（3 种取值）时，$64 \times 16 = 1024$ 已满足整除，全部 $36$ 组 <code>(BM, TM, BN, TN)</code> 均通过，合计 $3 \times 36 = 108$ 组。</li>
+</ul>
+</li>
+<li><strong>总计</strong>：最终通过 6 条脚本过滤、真正进入 <code>make</code> 编译并执行 Benchmark 的有效配置数为：
+\[25 + 108 = \mathbf{133\text{ 组}}\]
+（作者在博客中提到的“约 400 组”，是早期脚本同时扫描多种 <code>NUM_THREADS</code> 候选值时的规模。）</li>
+</ol>
+</div></details>
+<p>使用下面的交互实验室，你可以手动拨动 <code>BM=BN</code>、<code>BK</code> 与 <code>TM=TN</code>，实时观察 GMEM 算术强度、SMEM 算术强度、每线程寄存器压力与 SMEM 占用如何随参数同步联动：</p>
+<div data-widget="sgemm-tiling-ai"></div>
+<h2 id="3-launchbounds寄存器溢出悬崖与-smem-硬上限">3. <code>__launch_bounds__</code>、寄存器溢出悬崖与 SMEM 硬上限</h2>
+<p>通过上述 6 条语法约束的 133 组配置，并不意味着它们都能在物理 GPU 上高速运行——大量配置会撞上 <strong>寄存器文件（Register File）容量悬崖</strong> 或 <strong>48 KB 静态共享内存硬上限</strong>。</p>
+<h3 id="31-累加器寄存器的隐藏守恒律">3.1 累加器寄存器的隐藏守恒律</h3>
+<p>观察 <code>9_kernel_autotuned.cuh</code> 中的线程私有寄存器数组声明：</p>
+<pre><code class="hljs language-cpp"><span class="hljs-type">float</span> threadResults[WMITER * WNITER * TM * TN] = {<span class="hljs-number">0.0</span>};
+<span class="hljs-type">float</span> regM[TM] = {<span class="hljs-number">0.0</span>};
+<span class="hljs-type">float</span> regN[TN] = {<span class="hljs-number">0.0</span>};
+</code></pre>
+<p>由于 $WMITER \cdot TM = \frac{BM}{16}$ 且 $WNITER \cdot TN = \frac{BN}{16}$，代入后立即得到一个非常反直觉的恒等式：</p>
+<p>\[
+N_{\text{acc}} = WMITER \cdot WNITER \cdot TM \cdot TN = \frac{BM \times BN}{16 \times 16} = \frac{BM \times BN}{256}
+\]</p>
+<p><strong>也就是说，只要 <code>K9_NUM_THREADS = 256</code> 固定，每个线程必须持有的累加器寄存器数量完全由 <code>BM × BN</code> 唯一决定，与如何拆分 <code>TM</code>/<code>TN</code> 无关！</strong> 调小 <code>TM</code> 与 <code>TN</code> 只能略微减少暂存数组 <code>regM[TM]</code> + <code>regN[TN]</code> 的寄存器开销，同时还会增加 <code>WMITER × WNITER</code> 循环次数并导致 SMEM 重复读取。</p>
+<p>每线程总 32-bit 寄存器需求的估算模型为：</p>
+<p>\[
+N_{\text{reg}} \approx \underbrace{\frac{BM \cdot BN}{256}}_{\text{threadResults}} + \underbrace{(TM + TN)}_{\text{regM + regN}} + \underbrace{N_{\text{misc}}}_{\text{地址指针 / float4 临时量 / 循环计数器，约 } 20\text{–}32}
+\]</p>
+<h3 id="32-ampere-寄存器悬崖与-launchbounds256-的底层作用">3.2 Ampere 寄存器悬崖与 <code>__launch_bounds__(256)</code> 的底层作用</h3>
+<p>在 Ampere 架构（GA102 RTX A6000 / GA100 A100）上，每个 SM 的寄存器资源遵循两条铁律：</p>
+<ol>
+<li><strong>单 SM 寄存器总量</strong>：65,536 个 32-bit 寄存器（按 4 个 Sub-partition 均分，每个 Warp Scheduler 管理 16,384 个寄存器，分配粒度为 256 regs/Warp）。</li>
+<li><strong>单线程硬件天花板</strong>：<strong>255 个 32-bit 寄存器</strong>（硬件指令编码上限，任何线程绝对无法超过 255）。</li>
+</ol>
+<p>结合单 Block 256 线程（8 Warps），下表精确量化了不同 <code>(BM, BN)</code> 档位下的 <strong>Occupancy 悬崖</strong> 与 <strong>Register Spilling 悬崖</strong>：</p>
+<div class="table-wrap"><table>
+<thead>
+<tr>
+<th style="text-align:center">Block Tile <code>(BM × BN)</code></th>
+<th style="text-align:center">累加器 $N_{\text{acc}}$</th>
+<th style="text-align:center">估算总寄存器 $N_{\text{reg}}$</th>
+<th style="text-align:center">GA102 活跃 Block / SM</th>
+<th style="text-align:center">GA102 理论占用率（上限 1536 线程）</th>
+<th style="text-align:left">寄存器溢出（Spilling）风险</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td style="text-align:center"><strong><code>64 × 64</code></strong> (<code>TM=TN=4</code>)</td>
+<td style="text-align:center">16</td>
+<td style="text-align:center">~44–56</td>
+<td style="text-align:center"><strong>4–5 Blocks</strong>（1024–1280 线程）</td>
+<td style="text-align:center"><strong>66.7%–83.3%</strong></td>
+<td style="text-align:left">零溢出；A100 上可达 50%–62.5% 占用率</td>
+</tr>
+<tr>
+<td style="text-align:center"><strong><code>128 × 128</code></strong> (<code>TM=TN=8</code>)</td>
+<td style="text-align:center">64</td>
+<td style="text-align:center">~108–126</td>
+<td style="text-align:center"><strong>2 Blocks</strong>（512 线程 = 16 Warps）</td>
+<td style="text-align:center"><strong>33.3%</strong></td>
+<td style="text-align:left">安全处于 128 regs/thread 阈值内，每 Scheduler 驻留 4 个 Warp</td>
+</tr>
+<tr>
+<td style="text-align:center"><strong><code>128 × 128</code></strong>（越过 128 阈值）</td>
+<td style="text-align:center">64</td>
+<td style="text-align:center">&gt; 128（如 130）</td>
+<td style="text-align:center"><strong>骤降至 1 Block</strong>（256 线程）</td>
+<td style="text-align:center"><strong>16.7%（腰斩！）</strong></td>
+<td style="text-align:left"><strong>Occupancy 悬崖</strong>：多用 2 个寄存器导致活跃 Warp 直接减半</td>
+</tr>
+<tr>
+<td style="text-align:center"><strong><code>256 × 128</code></strong></td>
+<td style="text-align:center">128</td>
+<td style="text-align:center">~172–192</td>
+<td style="text-align:center"><strong>1 Block</strong>（256 线程）</td>
+<td style="text-align:center"><strong>16.7%</strong></td>
+<td style="text-align:left">极易触碰指令级延迟隐藏不足</td>
+</tr>
+<tr>
+<td style="text-align:center"><strong><code>256 × 256</code></strong></td>
+<td style="text-align:center"><strong>256</strong></td>
+<td style="text-align:center"><strong>&gt; 288 &gt;&gt; 255</strong></td>
+<td style="text-align:center">1 Block（严重退化）</td>
+<td style="text-align:center">16.7%（无效占用）</td>
+<td style="text-align:left"><strong>灾难性 Register Spilling</strong>：编译器被迫生成大量 <code>STL</code> / <code>LDL</code> 指令将累加器溢出到 Local Memory（经由 L1/L2/GMEM），吞吐暴跌数倍，触发 <code>timeout -v 4</code> 被强杀！</td>
+</tr>
+</tbody>
+</table></div>
+<p><strong>那么 <code>__launch_bounds__(K9_NUM_THREADS)</code> 在其中扮演什么角色？</strong></p>
+<p>CUDA 的 <code>__launch_bounds__(maxThreadsPerBlock, minBlocksPerMultiprocessor)</code> 允许只传第一参数（Kernel 9 写法：<code>__launch_bounds__(256)</code>）：</p>
+<ul>
+<li><strong>显式告知 <code>ptxas</code> 最大块尺寸为 256</strong>：若不标注，编译器必须兼容调用方以最大 1024 线程/Block 启动的可能性，在部分情况下会对寄存器使用采取偏保守策略；标注 <code>256</code> 后，编译器确知 $65536 / 256 = 256$（大于硬件单线程上限 255），从而放开寄存器分配优化空间（如激进循环展开与指令重排）而不必过早溢出到 Local Memory。</li>
+<li><strong>未指定第二参数 <code>minBlocksPerMultiprocessor</code> 的权衡</strong>：当省略第二参数时，默认约束为至少 1 个 Block/SM。如果你想强迫 <code>ptxas</code> 把寄存器死死压在 $\le 128$ 个以内以保证 <strong>2 Blocks/SM</strong>（防止出现 130 寄存器导致占用率腰斩的惨剧），则必须写成两参数形式 <code>__launch_bounds__(256, 2)</code>——但强压寄存器上限本身也有反噬风险：若活跃变量确实需要 132 个寄存器，硬压到 128 会逼迫编译器插入 <code>STL</code>/<code>LDL</code> 溢出指令，反而比 1 Block/SM 更慢。这正是 autotuning 需要实测验证的原因。</li>
+</ul>
+<h3 id="33-48-kb-静态共享内存悬崖">3.3 48 KB 静态共享内存悬崖</h3>
+<p>除了寄存器，静态声明的共享内存数组：</p>
+<pre><code class="hljs language-cpp">__shared__ <span class="hljs-type">float</span> As[BM * BK];
+__shared__ <span class="hljs-type">float</span> Bs[BK * BN];
+</code></pre>
+<p>占用字节数为：</p>
+<p>\[
+S_{\text{SMEM}} = (BM + BN) \times BK \times 4\text{ Bytes}
+\]</p>
+<p>在未调用 <code>cudaFuncSetAttribute(..., cudaFuncAttributeMaxDynamicSharedMemorySize, ...)</code> 申请动态扩展共享内存的情况下，CUDA 对单个 Block 的<strong>静态共享内存硬上限为 48 KB（49,152 Bytes）</strong>：</p>
+<ul>
+<li><code>BM=BN=128, BK=16</code>：$(128 + 128) \times 16 \times 4 = \mathbf{16\text{ KB}}$（2 Blocks/SM 共 32 KB $\ll$ GA102 的 100 KB/SM 上限，毫无压力）。</li>
+<li><code>BM=BN=128, BK=32</code>：$(128 + 128) \times 32 \times 4 = \mathbf{32\text{ KB}}$（2 Blocks/SM 共 64 KB，仍可容纳）。</li>
+<li><code>BM=BN=256, BK=32</code>：$(256 + 256) \times 32 \times 4 = \mathbf{64\text{ KB} > 48\text{ KB}}$（静态 SMEM 超限，编译/启动直接失败）。</li>
+<li><code>BM=BN=256, BK=64</code>：$(256 + 256) \times 64 \times 4 = \mathbf{128\text{ KB}}$（甚至超出 GA102 整个 SM 的 100 KB 物理 SRAM 总量）。</li>
+</ul>
+<h2 id="4-拆解黑盒为什么-a6000-与-a100-的最优参数截然不同">4. 拆解黑盒：为什么 A6000 与 A100 的最优参数截然不同？</h2>
+<p>作者在原文中谦虚地表示暂时无法解释为什么恰恰是这两组参数胜出，但留下了“计算机归根结底是可以被理解的”这句工程格言。借助 Roofline 模型与 GA102 / GA100 微架构参数，我们完全可以从第一性原理定量拆解这两个核心现象。</p>
+<h3 id="41-现象一在-rtx-a6000-上为何仅将-bk-从-8-翻倍至-16-就让性能从-1824-跃升至-1972-tflops81">4.1 现象一：在 RTX A6000 上，为何仅将 <code>BK</code> 从 <code>8</code> 翻倍至 <code>16</code> 就让性能从 18.24 跃升至 19.72 TFLOP/s（+8.1%）？</h3>
+<p>对比 <code>BM=BN=128, TM=TN=8</code> 下的 <code>BK=8</code>（K6）与 <code>BK=16</code>（K9）：</p>
+<ol>
+<li><strong><code>As</code> 的 GMEM <code>LDG.E.128</code> 访存行聚集度翻倍，L2 Sector 碎片减半</strong>：
+<ul>
+<li>观察搬运 <code>A</code> 矩阵的索引公式：<code>innerColA = threadIdx.x % (BK / 4)</code>，<code>innerRowA = threadIdx.x / (BK / 4)</code>。</li>
+<li>当 <strong><code>BK = 8</code></strong> 时：<code>BK / 4 = 2</code>，意味着每行只有 <strong>2 个相邻线程</strong> 连续读取 $2 \times 16\text{ B} = 32\text{ B}$，而同一个 Warp 的 32 个线程被强行分散到了 <strong>16 个相距 <code>K × 4 = 16 KB</code> 的不同行</strong>！单条 Warp 级 <code>LDG.E.128</code> 指令会向内存系统发射 16 个离散地址的 32-byte L2 Sector 请求，L1 缓存行（128 B）利用率极低。</li>
+<li>当 <strong><code>BK = 16</code></strong> 时：<code>BK / 4 = 4</code>，每行由 <strong>4 个相邻线程</strong> 连续读取 $4 \times 16\text{ B} = 64\text{ B}$，同一个 Warp 仅跨越 <strong>8 行</strong>——离散行跨度直接减半，L1/L2 合并度显著改善！</li>
+</ul>
+</li>
+<li><strong>外层循环与 <code>__syncthreads()</code> 同步栅栏次数减半</strong>：
+<ul>
+<li>对于 $K = 4096$，外层 <code>bkIdx</code> 迭代次数从 $4096 / 8 = 512$ 降至 $4096 / 16 = 256$。</li>
+<li>每轮外循环包含 <strong>2 次 <code>__syncthreads()</code></strong>（一次等待 SMEM 写完，一次等待 SMEM 读完），因此每个 Block 的全块同步栅栏总数从 <strong>1,024 次锐减至 512 次</strong>！由于 <code>__syncthreads()</code> 会强制所有 8 个 Warp 在 <code>BAR.SYNC</code> 处等待最慢的那个 Warp（特别是 GMEM 读延迟抖动带来的尾部延迟），将同步频次减半直接释放了大量被屏障吞噬的周期。</li>
+</ul>
+</li>
+<li><strong>零 Occupancy 代价</strong>：
+<ul>
+<li><code>BK=8 -&gt; 16</code> 使每 Block SMEM 从 8 KB 增至 16 KB，2 Blocks/SM 合计 32 KB，远未触及 GA102 的 100 KB SMEM/SM 上限；同时每线程累加器仍为 64 个，活跃 Warp 数维持不变。</li>
+</ul>
+</li>
+<li><strong>为何继续增大 <code>BK</code> 到 <code>32</code> 或 <code>64</code> 反而变慢？</strong>
+<ul>
+<li><code>BK = 32</code> 时，单次搬运 <code>As</code> 与 <code>Bs</code> 所需的 <code>offset</code> 循环次数翻倍（<code>rowStrideA = 32</code> 需要 4 轮 GMEM 加载才能开始计算），增加了进入计算前的突发访存排队延迟；同时更长的 <code>dotIdx</code> 内层循环在 <code>ptxas</code> 展开时增加了活跃寄存器生命周期与指令缓存（I-Cache）压力，导致寄存器触碰 128 阈值或引发发射停顿。</li>
+</ul>
+</li>
+</ol>
+<h3 id="42-现象二为何-rtx-a6000-最优是-1281281688而-a100-smx4-最优却是-64641644">4.2 现象二：为何 RTX A6000 最优是 <code>128/128/16/8/8</code>，而 A100 SMX4 最优却是 <code>64/64/16/4/4</code>？</h3>
+<p>将两张同属 Ampere 世代、却面向截然不同定位的 GPU 微架构指标并排对比，答案一目了然：</p>
+<div class="table-wrap"><table>
+<thead>
+<tr>
+<th style="text-align:left">硬件微架构指标</th>
+<th style="text-align:center">RTX A6000 (GA102, SM 8.6)</th>
+<th style="text-align:center">A100 SMX4 40GB (GA100, SM 8.0)</th>
+<th style="text-align:left">架构差异对分块策略的影响</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td style="text-align:left"><strong>每 SM FP32 CUDA Core 数</strong></td>
+<td style="text-align:center"><strong>128</strong>（64 专用 + 64 FP32/INT32 双发射）</td>
+<td style="text-align:center"><strong>64</strong>（FP32 单元仅为 GA102 一半）</td>
+<td style="text-align:left">A6000 单 SM FP32 算力极度充沛，极度饥渴高算术强度</td>
+</tr>
+<tr>
+<td style="text-align:left"><strong>SM 数量</strong></td>
+<td style="text-align:center">84 SMs</td>
+<td style="text-align:center"><strong>108 SMs</strong></td>
+<td style="text-align:left">A100 需要更多 Thread Blocks 才能填满 108 个 SM 避免 Wave 量化浪费</td>
+</tr>
+<tr>
+<td style="text-align:left"><strong>FP32 实测/标称峰值</strong></td>
+<td style="text-align:center">~30.9 TFLOP/s 持续（38.7 标称）</td>
+<td style="text-align:center"><strong>19.5 TFLOP/s</strong></td>
+<td style="text-align:left">A100 专长在 Tensor Core，纯 FP32 峰值约为 A6000 一半</td>
+</tr>
+<tr>
+<td style="text-align:left"><strong>显存带宽</strong></td>
+<td style="text-align:center">768 GB/s（GDDR6）</td>
+<td style="text-align:center"><strong>1,555 GB/s（HBM2e，2× 带宽）</strong></td>
+<td style="text-align:left">A100 显存供给能力翻倍</td>
+</tr>
+<tr>
+<td style="text-align:left"><strong>FP32 Roofline 拐点（Ridge Point）</strong></td>
+<td style="text-align:center"><strong>~40.2 FLOP/Byte</strong>（标称 50.4）</td>
+<td style="text-align:center"><strong>~12.5 FLOP/Byte</strong></td>
+<td style="text-align:left"><strong>决定性分水岭：A6000 算力/带宽比是 A100 的 3.2 倍！</strong></td>
+</tr>
+<tr>
+<td style="text-align:left"><strong>单 SM 最大常驻线程数</strong></td>
+<td style="text-align:center">1,536（48 Warps）</td>
+<td style="text-align:center"><strong>2,048（64 Warps）</strong></td>
+<td style="text-align:left">A100 允许通过低寄存器实现更高并发隐藏延迟</td>
+</tr>
+</tbody>
+</table></div>
+<p>现在把 <code>BM=BN=128</code> 与 <code>BM=BN=64</code> 的 <strong>GMEM 算术强度</strong> 代入两张卡的 Roofline 拐点进行定量比对：</p>
+<p>\[
+\text{AI}_{\text{GMEM}}(BM, BN) = \frac{2 \cdot BM \cdot BN \cdot BK}{(BM \cdot BK + BN \cdot BK) \cdot 4\text{ B}} = \frac{BM \cdot BN}{2(BM + BN)}\text{ FLOP/Byte}
+\]</p>
+<ul>
+<li>当 <strong><code>BM = BN = 64</code></strong> 时：$\text{AI}_{\text{GMEM}} = \frac{64 \times 64}{2 \times 128} = \mathbf{16.0\text{ FLOP/Byte}}$。</li>
+<li>当 <strong><code>BM = BN = 128</code></strong> 时：$\text{AI}_{\text{GMEM}} = \frac{128 \times 128}{2 \times 256} = \mathbf{32.0\text{ FLOP/Byte}}$。</li>
+</ul>
+<div class="callout"><p><strong>跨架构分化机制定量结论</strong></p>
+<ol>
+<li><strong>在 RTX A6000 上（拐点 40.2 FLOP/B）</strong>：<code>64×64</code> 分块的 GMEM 算术强度（16 FLOP/B）远低于拐点，会直接跌回 <strong>Memory-Bound</strong>；同时 <code>TM=TN=4</code> 的 SMEM 算术强度仅 $1.0\text{ FLOP/B}$（每次 <code>dotIdx</code> 仅做 16 次 FMA 却要读 8 个 SMEM float），无法喂饱 GA102 每 SM 128 个 FP32 Core。因此 A6000 必须押注 <code>128×128 / TM=TN=8</code>（GMEM AI = 32 FLOP/B，SMEM AI = 2.0 FLOP/B），用寄存器空间换极致数据复用。</li>
+<li><strong>在 A100 SMX4 上（拐点仅 12.5 FLOP/B）</strong>：<code>64×64</code> 分块的 GMEM 算术强度（<strong>16.0 FLOP/B</strong>）已经<strong>超过</strong> 12.5 FLOP/B 拐点！继续把分块扩大到 <code>128×128</code> 并不会带来显存带宽收益，反而产生两大负效应：
+<ul>
+<li><strong>Occupancy 骤降</strong>：<code>128×128</code> 需要 ~120 regs/thread，在 A100 上仅能跑 2 Blocks/SM（512/2048 = <strong>25% 占用率</strong>）；而 <code>64×64, TM=TN=4</code> 仅需 ~48 regs/thread，可跑 <strong>4–5 Blocks/SM（50%–62.5% 占用率）</strong>，延迟隐藏能力翻倍。</li>
+<li><strong>Tail Wave 量化损耗</strong>：对 $4096 \times 4096$ 矩阵，<code>128×128</code> 仅产生 $(4096/128)^2 = 1024$ 个 Block。分摊到 A100 的 108 个 SM 上（2 Blocks/SM $\implies$ 每波 216 Blocks），$1024 = 4 \times 216 + 160$，最后 1 波有近 26% 的 SM 处于空载尾波；而 <code>64×64</code> 产生 <strong>4,096 个 Block</strong>（约 8–10 个完整波次），尾部量化损耗被摊薄 4 倍！</li>
+</ul>
+</li>
+</ol>
+</div>
+<details class="problem-details"><summary>自测推导：计算 A6000 与 A100 上两种配置的 SMEM 算术强度与 Wave 数量</summary><div class="details-body"><ol>
+<li><strong>SMEM 算术强度公式</strong>：单线程在每步 <code>dotIdx</code> 从 SMEM 读取 <code>TM + TN</code> 个 <code>float</code>（共 $4(TM + TN)$ 字节），执行 $TM \times TN$ 次 FMA（共 $2 \cdot TM \cdot TN$ FLOP）：
+\[\text{AI}_{\text{SMEM}}(TM, TN) = \frac{2 \cdot TM \cdot TN}{4(TM + TN)} = \frac{TM \cdot TN}{2(TM + TN)}\text{ FLOP/Byte}\]
+<ul>
+<li><code>TM = TN = 4</code>：$\text{AI}_{\text{SMEM}} = \frac{16}{16} = 1.0\text{ FLOP/Byte}$（2 次 FMA / 每次标量 SMEM Load）。</li>
+<li><code>TM = TN = 8</code>：$\text{AI}_{\text{SMEM}} = \frac{64}{32} = 2.0\text{ FLOP/Byte}$（4 次 FMA / 每次标量 SMEM Load）。</li>
+</ul>
+</li>
+<li><strong>4096×4096 矩阵的 Block 总数与波次（Waves）估算</strong>：
+<ul>
+<li><code>BM = BN = 128</code>：总 Block 数 $= 32 \times 32 = 1024$。
+<ul>
+<li>A6000（84 SM × 2 Blocks/SM = 168 Blocks/Wave）：$1024 / 168 \approx 6.10$ Waves。</li>
+<li>A100（108 SM × 2 Blocks/SM = 216 Blocks/Wave）：$1024 / 216 \approx 4.74$ Waves（尾波利用率偏低）。</li>
+</ul>
+</li>
+<li><code>BM = BN = 64</code>：总 Block 数 $= 64 \times 64 = 4096$。
+<ul>
+<li>A100（108 SM × 4 Blocks/SM = 432 Blocks/Wave）：$4096 / 432 \approx 9.48$ Waves（几乎无尾波损耗，且并发 Warp 数翻倍）。</li>
+</ul>
+</li>
+</ul>
+</li>
+</ol>
+</div></details>
+<h2 id="5-k9-遗留的三个微架构天花板通向-kernel-10-warptiling">5. K9 遗留的三个微架构天花板（通向 Kernel 10 Warptiling）</h2>
+<p>即使经过自动调优，Kernel 9 仍停留在 <strong>84.8% cuBLAS</strong>（19.72 vs 23.25 TFLOP/s），距离最后 15% 的差距来自 <code>9_kernel_autotuned.cuh</code> 中三个尚未解决的结构性缺陷：</p>
+<ol>
+<li><strong>子块迭代循环位序倒置导致 SMEM 重复读取</strong>：
+<ul>
+<li>查看 K9 内层计算循环：<code>wmIdx</code> → <code>wnIdx</code> → <code>dotIdx</code>。当 <code>WMITER &gt; 1</code> 或 <code>WNITER &gt; 1</code> 时（例如 <code>BM=BN=128, TM=TN=4</code>），<code>As</code> 与 <code>Bs</code> 会在不同 <code>(wmIdx, wnIdx)</code> 之间被反复重新加载到 <code>regM</code>/<code>regN</code>，而不是在固定 <code>dotIdx</code> 下把 <code>regM[WMITER * TM]</code> 与 <code>regN[WNITER * TN]</code> 一次加载后共享做跨子块外积。</li>
+</ul>
+</li>
+<li><strong>缺乏真正的 Warp 级二维局部性映射</strong>：
+<ul>
+<li>K9 的 256 个线程沿 <code>16 × 16</code> 排布，导致单个 32 线程 Warp 横跨了 2 行 × 16 列线程（覆盖宽度横贯整个 <code>WN</code>），Warp 内部线程读取 <code>Bs</code> 时跨度大，难以最大化共享内存广播（Broadcast）与 128-bit <code>LDS.128</code> 吞吐。</li>
+</ul>
+</li>
+<li><strong><code>NUM_THREADS</code> 被锁死在 256，错失 128 线程/Block 的高弹性区间</strong>：
+<ul>
+<li>GA102 每个 SM 恰好有 <strong>4 个 Warp Scheduler</strong>，而 128 线程/Block 恰好是 <strong>4 个 Warp</strong>。采用 128 线程/Block 后，每个 Block 的总寄存器需求减半，SM 可以更灵活地调度 2–4 个独立 Block（减少单个大 Block 内 <code>__syncthreads()</code> 的相互等待）。</li>
+</ul>
+</li>
+</ol>
+<p>在下一章 <strong>Kernel 10：Warptiling</strong> 中，我们将正式引入 <strong>Block → Warp → Thread</strong> 三级层次分块、把 <code>NUM_THREADS</code> 降至 128，并将性能一举推上 <strong>21,779.3 GFLOP/s（93.7% cuBLAS）</strong>。</p>
+</article>
+      
+      <nav class="chapter-pager" aria-label="章节导航">
+        <a class="pager-card prev" href="../k7-k8-bank-conflicts/"><span class="pager-dir">← 上一章 (Part 7)</span><span class="pager-title">K7–K8：Bank Conflict 实测</span></a>
+        <a class="pager-card next" href="../k10-warptiling/"><span class="pager-dir">下一章 (Part 9) →</span><span class="pager-title">K10：Warptiling 三级分块</span></a>
+      </nav>
+    </main>
+    <aside class="toc-sidebar" aria-label="本页目录"><div class="toc-title">本页目录</div><ul class="toc-list"><li class="toc-h2"><a href="#1-架构重构为何必须把线程数与分块尺寸解耦">1. 架构重构：为何必须把线程数与分块尺寸解耦？</a></li><li class="toc-h3"><a href="#k9-的解耦方案固定-k9numthreads-256-子块迭代wmiter-wniter">K9 的解耦方案：固定 K9_NUM_THREADS = 256 + 子块迭代（WMITER × WNITER）</a></li><li class="toc-h3"><a href="#k6-与-k9-结构对比">K6 与 K9 结构对比</a></li><li class="toc-h2"><a href="#2-六维参数搜索空间与-6-条剪枝约束推导">2. 六维参数搜索空间与 6 条剪枝约束推导</a></li><li class="toc-h2"><a href="#3-launchbounds寄存器溢出悬崖与-smem-硬上限">3. __launch_bounds__、寄存器溢出悬崖与 SMEM 硬上限</a></li><li class="toc-h3"><a href="#31-累加器寄存器的隐藏守恒律">3.1 累加器寄存器的隐藏守恒律</a></li><li class="toc-h3"><a href="#32-ampere-寄存器悬崖与-launchbounds256-的底层作用">3.2 Ampere 寄存器悬崖与 __launch_bounds__(256) 的底层作用</a></li><li class="toc-h3"><a href="#33-48-kb-静态共享内存悬崖">3.3 48 KB 静态共享内存悬崖</a></li><li class="toc-h2"><a href="#4-拆解黑盒为什么-a6000-与-a100-的最优参数截然不同">4. 拆解黑盒：为什么 A6000 与 A100 的最优参数截然不同？</a></li><li class="toc-h3"><a href="#41-现象一在-rtx-a6000-上为何仅将-bk-从-8-翻倍至-16-就让性能从-1824-跃升至-1972-tflops81">4.1 现象一：在 RTX A6000 上，为何仅将 BK 从 8 翻倍至 16 就让性能从 18.24 跃升至 19.72 TFLOP/s（+8.1%）？</a></li><li class="toc-h3"><a href="#42-现象二为何-rtx-a6000-最优是-1281281688而-a100-smx4-最优却是-64641644">4.2 现象二：为何 RTX A6000 最优是 128/128/16/8/8，而 A100 SMX4 最优却是 64/64/16/4/4？</a></li><li class="toc-h2"><a href="#5-k9-遗留的三个微架构天花板通向-kernel-10-warptiling">5. K9 遗留的三个微架构天花板（通向 Kernel 10 Warptiling）</a></li></ul></aside>
+  </div>
+  <div class="lightbox" id="imgLightbox" hidden><img id="lightboxImg" src="" alt="" /></div>
+  <script src="../../assets/app.js"></script>
+  <script src="../../assets/widgets.js"></script>
+</body>
+</html>

@@ -1,0 +1,312 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Kernel 6：float4（128-bit）向量化访存与共享内存 A 矩阵转置 · 完整译文版 · SGEMM_CUDA</title>
+  <meta name="description" content="18,237 GFLOP/s（78.4% cuBLAS）：LDG.E.128 / LDS.128 指令生成与寄存器加载对齐" />
+  <link rel="stylesheet" href="../assets/styles.css" />
+  <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/highlight.js@11.10.0/styles/github-dark.min.css" />
+  <script>
+    window.MathJax = {
+      tex: { inlineMath: [['$', '$'], ['\\(', '\\)']], displayMath: [['$$', '$$'], ['\\[', '\\]']], processEscapes: true, tags: 'ams' },
+      options: { skipHtmlTags: ['script', 'noscript', 'style', 'textarea', 'pre', 'code'] }
+    };
+  </script>
+  <script id="MathJax-script" async src="https://cdn.jsdelivr.net/npm/mathjax@3/es5/tex-mml-chtml.js"></script>
+</head>
+<body>
+  <div class="progress-bar" id="readProgress"></div>
+  <header class="site-header">
+    <div class="header-left">
+      <button type="button" class="menu-btn" id="menuToggle" aria-label="打开章节目录">☰</button>
+      <a class="brand" href="../index.html">SGEMM_CUDA<span>完整译文版</span></a>
+    </div>
+    <div class="header-right">
+      <nav class="version-switch" aria-label="切换阅读版本">
+        <a href="../guide/k6-vectorize/" class="">交互精学版</a>
+        <a href="./" class="active">完整译文版</a>
+      </nav>
+      <a class="icon-btn" href="https://siboehm.com/articles/22/CUDA-MMM" target="_blank" rel="noopener">原著 Worklog ↗</a>
+      <a class="icon-btn" href="https://github.com/Seanium/sgemm-cuda-cn" target="_blank" rel="noopener" aria-label="GitHub 仓库" title="查看 GitHub 仓库">
+        <svg viewBox="0 0 16 16" width="16" height="16" fill="currentColor" aria-hidden="true"><path d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27.68 0 1.36.09 2 .27 1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.013 8.013 0 0016 8c0-4.42-3.58-8-8-8z"/></svg>
+      </a>
+      <button type="button" class="icon-btn" id="themeToggle">☾ 深色</button>
+    </div>
+  </header>
+  <div class="sidebar-backdrop" id="sidebarBackdrop" hidden></div>
+  <div class="page-shell">
+    <aside class="sidebar" id="sidebarNav" aria-label="全书章节导航"><div class="sidebar-group-title">基线与内存优化</div>
+<a class="nav-link" href="../index.html"><span class="nav-part">P0</span><span>总览与基准测试全景</span></a>
+<a class="nav-link" href="../k1-naive/"><span class="nav-part">P1</span><span>K1：朴素实现与理论下界</span></a>
+<a class="nav-link" href="../k2-coalescing/"><span class="nav-part">P2</span><span>K2：Global Memory 合并</span></a>
+<a class="nav-link" href="../k3-smem-blocking/"><span class="nav-part">P3</span><span>K3：共享内存分块缓存</span></a>
+<div class="sidebar-group-title">分块与向量化</div>
+<a class="nav-link" href="../k4-1d-blocktiling/"><span class="nav-part">P4</span><span>K4：1D Blocktiling</span></a>
+<a class="nav-link" href="../k5-2d-blocktiling/"><span class="nav-part">P5</span><span>K5：2D Blocktiling</span></a>
+<a class="nav-link active" href="../k6-vectorize/"><span class="nav-part">P6</span><span>K6：float4 向量化与转置</span></a>
+<div class="sidebar-group-title">进阶调优与前沿</div>
+<a class="nav-link" href="../k7-k8-bank-conflicts/"><span class="nav-part">P7</span><span>K7–K8：Bank Conflict 实测</span></a>
+<a class="nav-link" href="../k9-autotuning/"><span class="nav-part">P8</span><span>K9：模板化自动调优</span></a>
+<a class="nav-link" href="../k10-warptiling/"><span class="nav-part">P9</span><span>K10：Warptiling 三级分块</span></a>
+<a class="nav-link" href="../k11-k12-double-buffering/"><span class="nav-part">P10</span><span>K11–K12：双缓冲与前沿延伸</span></a></aside>
+    <main class="article-wrap">
+      <header class="chapter-header">
+        <div class="chapter-kicker">Part 6 · 完整译文版</div>
+        <h1 class="chapter-title">Kernel 6：float4（128-bit）向量化访存与共享内存 A 矩阵转置</h1>
+        <p class="chapter-subtitle">18,237 GFLOP/s（78.4% cuBLAS）：LDG.E.128 / LDS.128 指令生成与寄存器加载对齐</p>
+        <div class="chapter-meta">
+          <span>原著：<a href="https://github.com/siboehm/SGEMM_CUDA" target="_blank" rel="noopener">siboehm/SGEMM_CUDA ↗</a></span>
+          <span>·</span>
+          <a href="../guide/k6-vectorize/">切换至交互精学版 →</a>
+        </div>
+      </header>
+      <article class="prose"><p>在 Kernel 5 通过二维块分块（2D Blocktiling）将性能推升至约 16 TFLOP/s 后，GPU 性能分析器显示 Warp 仍频繁因内存流水线拥塞而停顿。本节完整翻译 Simon Boehm 原文关于 <strong>Kernel 6（向量化共享内存与全局内存访存）</strong> 的开发日志，并附上 <code>src/kernels/6_kernel_vectorize.cuh</code> 完整源码与逐段中文注解。通过将共享内存中的 <code>As</code> 矩阵转置以触发编译器自动生成 128-bit <code>LDS.128</code> 指令，并借助 <code>reinterpret_cast&lt;float4 *&gt;</code> 向编译器承诺全局内存的 128-bit 对齐以生成 <code>LDG.E.128</code> / <code>STG.E.128</code> 指令，SGEMM 性能在最终基准测试中跃升至 <strong>18,237.3 GFLOP/s（18.24 TFLOP/s，达到 cuBLAS 的 78.4%）</strong>。</p>
+<h2 id="kernel-6向量化-smem-与-gmem-访存">Kernel 6：向量化 SMEM 与 GMEM 访存</h2>
+<p>我此前已经暗示过的第一个优化，就是对 <code>As</code> 进行<strong>转置（Transpose）</strong>。这样做能够让我们使用向量化的共享内存加载指令（在 SASS 汇编中为 <code>LDS.128</code>）从 <code>As</code> 中读取数据。下图给出了与 Kernel 5 相同的三层内循环可视化示意图，唯一区别在于 <code>As</code> 在共享内存中已经以转置后的布局存放：</p>
+<figure class="book-figure"><img src="../assets/images/kernel_6_As_transpose.png" alt="Kernel 6 中 As 在共享内存内转置后的三层内循环与 dotIdx 展开示意图：现在从 As 加载 regM 也能与 Bs 加载 regN 一样使用向量化 SMEM 加载（LDS.128）" loading="lazy" /><figcaption>Kernel 6 中 As 在共享内存内转置后的三层内循环与 dotIdx 展开示意图：现在从 As 加载 regM 也能与 Bs 加载 regN 一样使用向量化 SMEM 加载（LDS.128）</figcaption></figure>
+<p>查看生成的汇编代码<button type="button" class="fn-ref" id="fnref-1" data-fn="1">[1]</button><span class="fn-inline" id="fn-inline-1" hidden><strong>[注 1]</strong> 原文此处附有 Godbolt 汇编对比链接（Compiler Explorer），展示了将 <code>As</code> 转置后，内层循环从 <code>As</code> 加载至寄存器阵列 <code>regM</code> 的 SASS 指令由原先的多条 32-bit <code>LDS</code> 变更为 128-bit 向量加载指令 <code>LDS.128</code>。</span>，我们可以看到：原先需要 32-bit <code>LDS</code> 指令来将 <code>As</code> 加载到寄存器中的操作，现在也变成了 128-bit 的 <code>LDS.128</code> 指令——与此前 <code>Bs</code> 的加载方式完全一致。仅这一项改动，就带来了约 <strong>500 GFLOP/s</strong>（约 <strong>3%</strong>）的加速。</p>
+<p>接下来，我们将使用向量数据类型——具体来说是 <code>float4</code>——把所有针对全局内存（GMEM）的加载与写回操作全部向量化。</p>
+<p>核心代码如下所示<button type="button" class="fn-ref" id="fnref-2" data-fn="2">[2]</button><span class="fn-inline" id="fn-inline-2" hidden><strong>[注 2]</strong> 原文此处附有完整 Kernel 6 的 Godbolt 链接，用于查看 <code>reinterpret_cast&lt;float4 *&gt;</code> 生成的 <code>LDG.E.128</code>、<code>STG.E.128</code> 与 <code>LDS.128</code> 等 SASS 汇编指令。</span>：</p>
+<pre><code class="hljs language-cpp">float4 tmp =
+    <span class="hljs-keyword">reinterpret_cast</span>&lt;float4 *&gt;(&amp;A[innerRowA * K + innerColA * <span class="hljs-number">4</span>])[<span class="hljs-number">0</span>];
+<span class="hljs-comment">// 在 GMEM 到 SMEM 的搬运过程中顺带完成 A 的转置</span>
+As[(innerColA * <span class="hljs-number">4</span> + <span class="hljs-number">0</span>) * BM + innerRowA] = tmp.x;
+As[(innerColA * <span class="hljs-number">4</span> + <span class="hljs-number">1</span>) * BM + innerRowA] = tmp.y;
+As[(innerColA * <span class="hljs-number">4</span> + <span class="hljs-number">2</span>) * BM + innerRowA] = tmp.z;
+As[(innerColA * <span class="hljs-number">4</span> + <span class="hljs-number">3</span>) * BM + innerRowA] = tmp.w;
+
+<span class="hljs-keyword">reinterpret_cast</span>&lt;float4 *&gt;(&amp;Bs[innerRowB * BN + innerColB * <span class="hljs-number">4</span>])[<span class="hljs-number">0</span>] =
+    <span class="hljs-keyword">reinterpret_cast</span>&lt;float4 *&gt;(&amp;B[innerRowB * N + innerColB * <span class="hljs-number">4</span>])[<span class="hljs-number">0</span>];
+__syncthreads();
+</code></pre>
+<p>这使得原本的 32-bit 全局内存加载与存储指令（<code>LDG.E</code> 和 <code>STG.E</code>）被替换为了对应的 128-bit 宽指令（<code>LDG.E.128</code> 和 <code>STG.E.128</code>）。</p>
+<p>起初我曾感到困惑，为什么下面这种写法：</p>
+<pre><code class="hljs language-cpp"><span class="hljs-keyword">reinterpret_cast</span>&lt;float4 *&gt;(&amp;Bs[innerRowB * BN + innerColB * <span class="hljs-number">4</span>])[<span class="hljs-number">0</span>] =
+    <span class="hljs-keyword">reinterpret_cast</span>&lt;float4 *&gt;(&amp;B[innerRowB * N + innerColB * <span class="hljs-number">4</span>])[<span class="hljs-number">0</span>];
+</code></pre>
+<p>会比手动展开这四次访存（或者使用 <code>#pragma unroll</code>）更快：</p>
+<pre><code class="hljs language-cpp">Bs[innerRowB * BN + innerColB * <span class="hljs-number">4</span> + <span class="hljs-number">0</span>] = B[innerRowB * N + innerColB * <span class="hljs-number">4</span> + <span class="hljs-number">0</span>];
+Bs[innerRowB * BN + innerColB * <span class="hljs-number">4</span> + <span class="hljs-number">1</span>] = B[innerRowB * N + innerColB * <span class="hljs-number">4</span> + <span class="hljs-number">1</span>];
+Bs[innerRowB * BN + innerColB * <span class="hljs-number">4</span> + <span class="hljs-number">2</span>] = B[innerRowB * N + innerColB * <span class="hljs-number">4</span> + <span class="hljs-number">2</span>];
+Bs[innerRowB * BN + innerColB * <span class="hljs-number">4</span> + <span class="hljs-number">3</span>] = B[innerRowB * N + innerColB * <span class="hljs-number">4</span> + <span class="hljs-number">3</span>];
+</code></pre>
+<p>按理说，编译器难道不应该能够把第二种写法自动合并，同样生成 128-bit 加载指令吗？</p>
+<p>我认为原因在于：编译器无法验证传入 Kernel 的 <code>float* B</code> 指针是否满足 <strong>128-bit 对齐</strong>，而这正是使用 <code>LDG.E.128</code> 的硬性前提条件。因此，<code>reinterpret_cast</code> 的唯一作用，就是向编译器<strong>承诺</strong> <code>float* B</code> 指针在运行时一定是对齐的。<button type="button" class="fn-ref" id="fnref-3" data-fn="3">[3]</button><span class="fn-inline" id="fn-inline-3" hidden><strong>[注 3]</strong> 可以将其与共享内存（SMEM）加载作对比：在 SMEM 中编译器能够自动生成向量化加载指令（无需 <code>reinterpret_cast</code>），因为共享内存是由编译器而非用户代码管理的，编译器可以静态确定其起始地址与步长均满足 128-bit 对齐。</span></p>
+<p>Kernel 6 达到了 <strong>19 TFLOP/s</strong><button type="button" class="fn-ref" id="fnref-4" data-fn="4">[4]</button><span class="fn-inline" id="fn-inline-4" hidden><strong>[注 4]</strong> 注：原文撰写阶段在 RTX A6000 上记录为约 19 TFLOP/s；在仓库 <code>README.md</code> 最终统一口径的 $4096 \times 4096 \times 4096$ FP32 基准测试表中，Kernel 6 实测为 <strong>18,237.3 GFLOP/s（18.24 TFLOP/s）</strong>，达到 cuBLAS（<code>23,249.6 GFLOP/s</code>）的 <strong>78.4%</strong>，相较 Kernel 5（<code>15,971.7 GFLOP/s</code>，68.7% cuBLAS）提升了 <strong>+14.2%</strong>。</span>。尽管如此，性能分析器依然暴露出不少问题区域和优化空间：我们遇到了<strong>共享内存 Bank Conflict</strong>（cuBLAS 避免了这一问题），当前的 <strong>Occupancy（占用率）</strong> 比实际所需的更高，而且我们还没有实现任何<strong>双缓冲（Double Buffering）</strong>（CUTLASS 文档似乎表明这项技术相当有效）。</p>
+<p>不过在深入处理那些较复杂的问题之前，让我们先摘取一些触手可及的果实：对 Kernel 的分块参数进行<strong>自动调优（Autotuning）</strong>。</p>
+<hr>
+<h2 id="上游完整源码srckernels6kernelvectorizecuh">上游完整源码：<code>src/kernels/6_kernel_vectorize.cuh</code></h2>
+<p>以下为 <code>siboehm/SGEMM_CUDA</code> 仓库中 Kernel 6 的完整原始代码：</p>
+<pre><code class="hljs language-cpp"><span class="hljs-meta">#<span class="hljs-keyword">pragma</span> once</span>
+
+<span class="hljs-meta">#<span class="hljs-keyword">include</span> <span class="hljs-string">&lt;algorithm&gt;</span></span>
+<span class="hljs-meta">#<span class="hljs-keyword">include</span> <span class="hljs-string">&lt;cassert&gt;</span></span>
+<span class="hljs-meta">#<span class="hljs-keyword">include</span> <span class="hljs-string">&lt;cstdio&gt;</span></span>
+<span class="hljs-meta">#<span class="hljs-keyword">include</span> <span class="hljs-string">&lt;cstdlib&gt;</span></span>
+<span class="hljs-meta">#<span class="hljs-keyword">include</span> <span class="hljs-string">&lt;cublas_v2.h&gt;</span></span>
+<span class="hljs-meta">#<span class="hljs-keyword">include</span> <span class="hljs-string">&lt;cuda_runtime.h&gt;</span></span>
+
+<span class="hljs-meta">#<span class="hljs-keyword">define</span> CEIL_DIV(M, N) (((M) + (N)-1) / (N))</span>
+
+<span class="hljs-keyword">template</span> &lt;<span class="hljs-type">const</span> <span class="hljs-type">int</span> BM, <span class="hljs-type">const</span> <span class="hljs-type">int</span> BN, <span class="hljs-type">const</span> <span class="hljs-type">int</span> BK, <span class="hljs-type">const</span> <span class="hljs-type">int</span> TM, <span class="hljs-type">const</span> <span class="hljs-type">int</span> TN&gt;
+<span class="hljs-function">__global__ <span class="hljs-type">void</span> <span class="hljs-title">sgemmVectorize</span><span class="hljs-params">(<span class="hljs-type">int</span> M, <span class="hljs-type">int</span> N, <span class="hljs-type">int</span> K, <span class="hljs-type">float</span> alpha, <span class="hljs-type">float</span> *A,
+                               <span class="hljs-type">float</span> *B, <span class="hljs-type">float</span> beta, <span class="hljs-type">float</span> *C)</span> </span>{
+  <span class="hljs-type">const</span> uint cRow = blockIdx.y;
+  <span class="hljs-type">const</span> uint cCol = blockIdx.x;
+
+  <span class="hljs-comment">// BN/TN are the number of threads to span a column</span>
+  <span class="hljs-type">const</span> <span class="hljs-type">int</span> threadCol = threadIdx.x % (BN / TN);
+  <span class="hljs-type">const</span> <span class="hljs-type">int</span> threadRow = threadIdx.x / (BN / TN);
+
+  <span class="hljs-comment">// allocate space for the current blocktile in smem</span>
+  __shared__ <span class="hljs-type">float</span> As[BM * BK];
+  __shared__ <span class="hljs-type">float</span> Bs[BK * BN];
+
+  <span class="hljs-comment">// Move blocktile to beginning of A&#x27;s row and B&#x27;s column</span>
+  A += cRow * BM * K;
+  B += cCol * BN;
+  C += cRow * BM * N + cCol * BN;
+
+  <span class="hljs-comment">// calculating the indices that this thread will load into SMEM</span>
+  <span class="hljs-comment">// we&#x27;ll load 128bit / 32bit = 4 elements per thread at each step</span>
+  <span class="hljs-type">const</span> uint innerRowA = threadIdx.x / (BK / <span class="hljs-number">4</span>);
+  <span class="hljs-type">const</span> uint innerColA = threadIdx.x % (BK / <span class="hljs-number">4</span>);
+  <span class="hljs-type">const</span> uint innerRowB = threadIdx.x / (BN / <span class="hljs-number">4</span>);
+  <span class="hljs-type">const</span> uint innerColB = threadIdx.x % (BN / <span class="hljs-number">4</span>);
+
+  <span class="hljs-comment">// allocate thread-local cache for results in registerfile</span>
+  <span class="hljs-type">float</span> threadResults[TM * TN] = {<span class="hljs-number">0.0</span>};
+  <span class="hljs-type">float</span> regM[TM] = {<span class="hljs-number">0.0</span>};
+  <span class="hljs-type">float</span> regN[TN] = {<span class="hljs-number">0.0</span>};
+
+  <span class="hljs-comment">// outer-most loop over block tiles</span>
+  <span class="hljs-keyword">for</span> (uint bkIdx = <span class="hljs-number">0</span>; bkIdx &lt; K; bkIdx += BK) {
+    <span class="hljs-comment">// populate the SMEM caches</span>
+    <span class="hljs-comment">// transpose A while loading it</span>
+    float4 tmp =
+        <span class="hljs-keyword">reinterpret_cast</span>&lt;float4 *&gt;(&amp;A[innerRowA * K + innerColA * <span class="hljs-number">4</span>])[<span class="hljs-number">0</span>];
+    As[(innerColA * <span class="hljs-number">4</span> + <span class="hljs-number">0</span>) * BM + innerRowA] = tmp.x;
+    As[(innerColA * <span class="hljs-number">4</span> + <span class="hljs-number">1</span>) * BM + innerRowA] = tmp.y;
+    As[(innerColA * <span class="hljs-number">4</span> + <span class="hljs-number">2</span>) * BM + innerRowA] = tmp.z;
+    As[(innerColA * <span class="hljs-number">4</span> + <span class="hljs-number">3</span>) * BM + innerRowA] = tmp.w;
+
+    <span class="hljs-keyword">reinterpret_cast</span>&lt;float4 *&gt;(&amp;Bs[innerRowB * BN + innerColB * <span class="hljs-number">4</span>])[<span class="hljs-number">0</span>] =
+        <span class="hljs-keyword">reinterpret_cast</span>&lt;float4 *&gt;(&amp;B[innerRowB * N + innerColB * <span class="hljs-number">4</span>])[<span class="hljs-number">0</span>];
+    __syncthreads();
+
+    <span class="hljs-comment">// advance blocktile</span>
+    A += BK;     <span class="hljs-comment">// move BK columns to right</span>
+    B += BK * N; <span class="hljs-comment">// move BK rows down</span>
+
+    <span class="hljs-comment">// calculate per-thread results</span>
+    <span class="hljs-keyword">for</span> (uint dotIdx = <span class="hljs-number">0</span>; dotIdx &lt; BK; ++dotIdx) {
+      <span class="hljs-comment">// block into registers</span>
+      <span class="hljs-keyword">for</span> (uint i = <span class="hljs-number">0</span>; i &lt; TM; ++i) {
+        regM[i] = As[dotIdx * BM + threadRow * TM + i];
+      }
+      <span class="hljs-keyword">for</span> (uint i = <span class="hljs-number">0</span>; i &lt; TN; ++i) {
+        regN[i] = Bs[dotIdx * BN + threadCol * TN + i];
+      }
+      <span class="hljs-keyword">for</span> (uint resIdxM = <span class="hljs-number">0</span>; resIdxM &lt; TM; ++resIdxM) {
+        <span class="hljs-keyword">for</span> (uint resIdxN = <span class="hljs-number">0</span>; resIdxN &lt; TN; ++resIdxN) {
+          threadResults[resIdxM * TN + resIdxN] +=
+              regM[resIdxM] * regN[resIdxN];
+        }
+      }
+    }
+    __syncthreads();
+  }
+
+  <span class="hljs-comment">// write out the results</span>
+  <span class="hljs-keyword">for</span> (uint resIdxM = <span class="hljs-number">0</span>; resIdxM &lt; TM; resIdxM += <span class="hljs-number">1</span>) {
+    <span class="hljs-keyword">for</span> (uint resIdxN = <span class="hljs-number">0</span>; resIdxN &lt; TN; resIdxN += <span class="hljs-number">4</span>) {
+      <span class="hljs-comment">// load C vector into registers</span>
+      float4 tmp = <span class="hljs-keyword">reinterpret_cast</span>&lt;float4 *&gt;(
+          &amp;C[(threadRow * TM + resIdxM) * N + threadCol * TN + resIdxN])[<span class="hljs-number">0</span>];
+      <span class="hljs-comment">// perform GEMM update in reg</span>
+      tmp.x = alpha * threadResults[resIdxM * TN + resIdxN] + beta * tmp.x;
+      tmp.y = alpha * threadResults[resIdxM * TN + resIdxN + <span class="hljs-number">1</span>] + beta * tmp.y;
+      tmp.z = alpha * threadResults[resIdxM * TN + resIdxN + <span class="hljs-number">2</span>] + beta * tmp.z;
+      tmp.w = alpha * threadResults[resIdxM * TN + resIdxN + <span class="hljs-number">3</span>] + beta * tmp.w;
+      <span class="hljs-comment">// write back</span>
+      <span class="hljs-keyword">reinterpret_cast</span>&lt;float4 *&gt;(
+          &amp;C[(threadRow * TM + resIdxM) * N + threadCol * TN + resIdxN])[<span class="hljs-number">0</span>] =
+          tmp;
+    }
+  }
+}
+</code></pre>
+<h3 id="配套启动配置摘自-srcrunnercu">配套启动配置（摘自 <code>src/runner.cu</code>）</h3>
+<pre><code class="hljs language-cpp"><span class="hljs-function"><span class="hljs-type">void</span> <span class="hljs-title">runSgemmVectorize</span><span class="hljs-params">(<span class="hljs-type">int</span> M, <span class="hljs-type">int</span> N, <span class="hljs-type">int</span> K, <span class="hljs-type">float</span> alpha, <span class="hljs-type">float</span> *A, <span class="hljs-type">float</span> *B,
+                       <span class="hljs-type">float</span> beta, <span class="hljs-type">float</span> *C)</span> </span>{
+  <span class="hljs-type">const</span> uint BK = <span class="hljs-number">8</span>;
+  <span class="hljs-type">const</span> uint TM = <span class="hljs-number">8</span>;
+  <span class="hljs-type">const</span> uint TN = <span class="hljs-number">8</span>;
+  <span class="hljs-keyword">if</span> (M &gt;= <span class="hljs-number">128</span> <span class="hljs-keyword">and</span> N &gt;= <span class="hljs-number">128</span>) {
+    <span class="hljs-type">const</span> uint BM = <span class="hljs-number">128</span>;
+    <span class="hljs-type">const</span> uint BN = <span class="hljs-number">128</span>;
+    <span class="hljs-function">dim3 <span class="hljs-title">gridDim</span><span class="hljs-params">(CEIL_DIV(N, BN), CEIL_DIV(M, BM))</span></span>;
+    <span class="hljs-function">dim3 <span class="hljs-title">blockDim</span><span class="hljs-params">((BM * BN) / (TM * TN))</span></span>;
+    sgemmVectorize&lt;BM, BN, BK, TM, TN&gt;
+        &lt;&lt;&lt;gridDim, blockDim&gt;&gt;&gt;(M, N, K, alpha, A, B, beta, C);
+  } <span class="hljs-keyword">else</span> {
+    <span class="hljs-type">const</span> uint BM = <span class="hljs-number">64</span>;
+    <span class="hljs-type">const</span> uint BN = <span class="hljs-number">64</span>;
+    <span class="hljs-function">dim3 <span class="hljs-title">gridDim</span><span class="hljs-params">(CEIL_DIV(N, BN), CEIL_DIV(M, BM))</span></span>;
+    <span class="hljs-function">dim3 <span class="hljs-title">blockDim</span><span class="hljs-params">((BM * BN) / (TM * TN))</span></span>;
+    sgemmVectorize&lt;BM, BN, BK, TM, TN&gt;
+        &lt;&lt;&lt;gridDim, blockDim&gt;&gt;&gt;(M, N, K, alpha, A, B, beta, C);
+  }
+}
+</code></pre>
+<hr>
+<h2 id="源码逐段工程注解">源码逐段工程注解</h2>
+<ol>
+<li><strong>线程块与向量化搬运索引（第 79–97 行）</strong>：
+<ul>
+<li>在标准配置 $BM = BN = 128, BK = 8, TM = TN = 8$ 下，每个 Block 包含 $(128 \times 128) / (8 \times 8) = 256$ 个线程（即 8 个 Warp）。</li>
+<li><code>As</code> 与 <code>Bs</code> 各自恰好包含 $128 \times 8 = 1024$ 个 <code>float</code>，按每线程每次读取 1 个 <code>float4</code>（4 个 <code>float</code> = 128 bit）计算，256 个线程<strong>单步即可填满整个 SMEM 分块</strong>（$256 \times 4 = 1024$），因此 Kernel 5 中用于多轮搬运的 <code>strideA</code> / <code>strideB</code> 循环被完全移除。</li>
+<li><code>innerRowA = threadIdx.x / (BK / 4)</code> 将每 2 个连续线程映射至 <code>A</code> 的同一行（<code>innerColA</code> 取 <code>0</code> 或 <code>1</code>，分别负责列 <code>0..3</code> 与 <code>4..7</code>）；<code>innerRowB = threadIdx.x / (BN / 4)</code> 将每 32 个连续线程（恰好 1 个完整 Warp）映射至 <code>B</code> 的同一行（<code>innerColB</code> 取 <code>0..31</code>，覆盖整行 128 个 <code>float</code>）。</li>
+</ul>
+</li>
+<li><strong><code>A</code> 的 128-bit 向量加载与就地转置写入（第 108–113 行）</strong>：
+<ul>
+<li>通过 <code>reinterpret_cast&lt;float4 *&gt;(&amp;A[innerRowA * K + innerColA * 4])[0]</code> 发射单条 <code>LDG.E.128</code> 将 4 个连续 <code>float</code> 读入寄存器 <code>tmp</code>。</li>
+<li>随后将 <code>tmp.x</code>、<code>tmp.y</code>、<code>tmp.z</code>、<code>tmp.w</code> 拆开，按列主序偏移 <code>(innerColA * 4 + c) * BM + innerRowA</code> 写入 <code>As</code>。此时 <code>As</code> 在共享内存中的逻辑排布由 <code>[BM][BK]</code>（$128 \times 8$）转置为 <code>[BK][BM]</code>（$8 \times 128$）。</li>
+</ul>
+</li>
+<li><strong><code>B</code> 的 128-bit 端到端向量化搬运（第 115–116 行）</strong>：
+<ul>
+<li><code>B</code> 无需转置，源地址与目标地址均通过 <code>reinterpret_cast&lt;float4 *&gt;</code> 直接完成 128-bit 读取与 128-bit 写入，分别编译为 <code>LDG.E.128</code> 与 <code>STS.128</code>。</li>
+</ul>
+</li>
+<li><strong>内层 <code>dotIdx</code> 循环触发双侧 <code>LDS.128</code> 自动向量化（第 124–138 行）</strong>：
+<ul>
+<li>由于 <code>As</code> 已转置为 <code>[BK][BM]</code>，第 127 行 <code>As[dotIdx * BM + threadRow * TM + i]</code> 随着 <code>i</code> 递增访问<strong>连续地址</strong>，且基址 <code>dotIdx * 128 + threadRow * 8</code> 为编译期可知的 16 字节对齐偏移，编译器自动将 8 次标量读合并为 2 条 <code>LDS.128</code>。</li>
+<li>第 130 行读取 <code>Bs</code> 同样生成 2 条 <code>LDS.128</code>，使每轮 <code>dotIdx</code> 的共享内存加载指令数从 Kernel 5 的 10 条（8 条 <code>LDS</code> + 2 条 <code>LDS.128</code>）骤降至 4 条 <code>LDS.128</code>。</li>
+</ul>
+</li>
+<li><strong>结果写回阶段（Epilogue）的向量化（第 142–158 行）</strong>：
+<ul>
+<li>写回 $C = \alpha AB + \beta C$ 时，<code>resIdxN</code> 以步长 4 推进，使用 <code>float4</code> 以 <code>LDG.E.128</code> 读取 <code>C</code> 的旧值，在寄存器中完成 4 路乘加更新，再以 <code>STG.E.128</code> 写回全局内存，将每线程写回阶段的 GMEM 访存指令数压缩为原来的 $1/4$。</li>
+</ul>
+</li>
+</ol>
+<hr>
+<h2 id="基准性能对照rtx-a60004096-times-4096-times-4096-fp32">基准性能对照（RTX A6000，$4096 \times 4096 \times 4096$ FP32）</h2>
+<div class="table-wrap"><table>
+<thead>
+<tr>
+<th style="text-align:left">版本</th>
+<th style="text-align:left">核心优化</th>
+<th style="text-align:right">实测算力（GFLOP/s）</th>
+<th style="text-align:right">相对 cuBLAS</th>
+<th style="text-align:right">相对上一版本增益</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td style="text-align:left">Kernel 5</td>
+<td style="text-align:left">2D Blocktiling（$8\times 8$ 寄存器外积）</td>
+<td style="text-align:right"><code>15,971.7</code></td>
+<td style="text-align:right">68.7%</td>
+<td style="text-align:right">基线</td>
+</tr>
+<tr>
+<td style="text-align:left">Kernel 6（仅转置 <code>As</code>）</td>
+<td style="text-align:left">启用 <code>As</code> 侧 <code>LDS.128</code> 自动向量化</td>
+<td style="text-align:right">约 <code>16,470</code>（+500）</td>
+<td style="text-align:right">~70.8%</td>
+<td style="text-align:right">+3.1%</td>
+</tr>
+<tr>
+<td style="text-align:left"><strong>Kernel 6（完整版）</strong></td>
+<td style="text-align:left"><code>As</code> 转置 + GMEM <code>float4</code>（<code>LDG/STG.E.128</code>）</td>
+<td style="text-align:right"><strong><code>18,237.3</code></strong></td>
+<td style="text-align:right"><strong>78.4%</strong></td>
+<td style="text-align:right"><strong>+14.2%</strong></td>
+</tr>
+<tr>
+<td style="text-align:left">Kernel 0（cuBLAS）</td>
+<td style="text-align:left">NVIDIA 官方 FP32 参考实现</td>
+<td style="text-align:right"><code>23,249.6</code></td>
+<td style="text-align:right">100.0%</td>
+<td style="text-align:right">—</td>
+</tr>
+</tbody>
+</table></div>
+</article>
+      <section class="endnotes-section" id="footnotes"><h2>本节注释</h2><ol><li id="fn-1">原文此处附有 Godbolt 汇编对比链接（Compiler Explorer），展示了将 <code>As</code> 转置后，内层循环从 <code>As</code> 加载至寄存器阵列 <code>regM</code> 的 SASS 指令由原先的多条 32-bit <code>LDS</code> 变更为 128-bit 向量加载指令 <code>LDS.128</code>。 <a class="fn-back" href="#fnref-1">↩ 返回正文</a></li><li id="fn-2">原文此处附有完整 Kernel 6 的 Godbolt 链接，用于查看 <code>reinterpret_cast&lt;float4 *&gt;</code> 生成的 <code>LDG.E.128</code>、<code>STG.E.128</code> 与 <code>LDS.128</code> 等 SASS 汇编指令。 <a class="fn-back" href="#fnref-2">↩ 返回正文</a></li><li id="fn-3">可以将其与共享内存（SMEM）加载作对比：在 SMEM 中编译器能够自动生成向量化加载指令（无需 <code>reinterpret_cast</code>），因为共享内存是由编译器而非用户代码管理的，编译器可以静态确定其起始地址与步长均满足 128-bit 对齐。 <a class="fn-back" href="#fnref-3">↩ 返回正文</a></li><li id="fn-4">注：原文撰写阶段在 RTX A6000 上记录为约 19 TFLOP/s；在仓库 <code>README.md</code> 最终统一口径的 $4096 \times 4096 \times 4096$ FP32 基准测试表中，Kernel 6 实测为 <strong>18,237.3 GFLOP/s（18.24 TFLOP/s）</strong>，达到 cuBLAS（<code>23,249.6 GFLOP/s</code>）的 <strong>78.4%</strong>，相较 Kernel 5（<code>15,971.7 GFLOP/s</code>，68.7% cuBLAS）提升了 <strong>+14.2%</strong>。 <a class="fn-back" href="#fnref-4">↩ 返回正文</a></li></ol></section>
+      <nav class="chapter-pager" aria-label="章节导航">
+        <a class="pager-card prev" href="../k5-2d-blocktiling/"><span class="pager-dir">← 上一章 (Part 5)</span><span class="pager-title">K5：2D Blocktiling</span></a>
+        <a class="pager-card next" href="../k7-k8-bank-conflicts/"><span class="pager-dir">下一章 (Part 7) →</span><span class="pager-title">K7–K8：Bank Conflict 实测</span></a>
+      </nav>
+    </main>
+    <aside class="toc-sidebar" aria-label="本页目录"><div class="toc-title">本页目录</div><ul class="toc-list"><li class="toc-h2"><a href="#kernel-6向量化-smem-与-gmem-访存">Kernel 6：向量化 SMEM 与 GMEM 访存</a></li><li class="toc-h2"><a href="#上游完整源码srckernels6kernelvectorizecuh">上游完整源码：src/kernels/6_kernel_vectorize.cuh</a></li><li class="toc-h3"><a href="#配套启动配置摘自-srcrunnercu">配套启动配置（摘自 src/runner.cu）</a></li><li class="toc-h2"><a href="#源码逐段工程注解">源码逐段工程注解</a></li><li class="toc-h2"><a href="#基准性能对照rtx-a60004096-times-4096-times-4096-fp32">基准性能对照（RTX A6000，$4096 \times 4096 \times 4096$ FP32）</a></li></ul></aside>
+  </div>
+  <div class="lightbox" id="imgLightbox" hidden><img id="lightboxImg" src="" alt="" /></div>
+  <script src="../assets/app.js"></script>
+  
+</body>
+</html>

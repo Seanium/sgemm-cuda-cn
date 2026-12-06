@@ -1,0 +1,360 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Kernel 3：Shared Memory Cache-Blocking 与 Occupancy 计算 · 完整译文版 · SGEMM_CUDA</title>
+  <meta name="description" content="2,980 GFLOP/s（12.8% cuBLAS）：片上 SRAM 复用、SM 占用率公式与 Profiler 停顿剖析" />
+  <link rel="stylesheet" href="../assets/styles.css" />
+  <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/highlight.js@11.10.0/styles/github-dark.min.css" />
+  <script>
+    window.MathJax = {
+      tex: { inlineMath: [['$', '$'], ['\\(', '\\)']], displayMath: [['$$', '$$'], ['\\[', '\\]']], processEscapes: true, tags: 'ams' },
+      options: { skipHtmlTags: ['script', 'noscript', 'style', 'textarea', 'pre', 'code'] }
+    };
+  </script>
+  <script id="MathJax-script" async src="https://cdn.jsdelivr.net/npm/mathjax@3/es5/tex-mml-chtml.js"></script>
+</head>
+<body>
+  <div class="progress-bar" id="readProgress"></div>
+  <header class="site-header">
+    <div class="header-left">
+      <button type="button" class="menu-btn" id="menuToggle" aria-label="打开章节目录">☰</button>
+      <a class="brand" href="../index.html">SGEMM_CUDA<span>完整译文版</span></a>
+    </div>
+    <div class="header-right">
+      <nav class="version-switch" aria-label="切换阅读版本">
+        <a href="../guide/k3-smem-blocking/" class="">交互精学版</a>
+        <a href="./" class="active">完整译文版</a>
+      </nav>
+      <a class="icon-btn" href="https://siboehm.com/articles/22/CUDA-MMM" target="_blank" rel="noopener">原著 Worklog ↗</a>
+      <a class="icon-btn" href="https://github.com/Seanium/sgemm-cuda-cn" target="_blank" rel="noopener" aria-label="GitHub 仓库" title="查看 GitHub 仓库">
+        <svg viewBox="0 0 16 16" width="16" height="16" fill="currentColor" aria-hidden="true"><path d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27.68 0 1.36.09 2 .27 1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.013 8.013 0 0016 8c0-4.42-3.58-8-8-8z"/></svg>
+      </a>
+      <button type="button" class="icon-btn" id="themeToggle">☾ 深色</button>
+    </div>
+  </header>
+  <div class="sidebar-backdrop" id="sidebarBackdrop" hidden></div>
+  <div class="page-shell">
+    <aside class="sidebar" id="sidebarNav" aria-label="全书章节导航"><div class="sidebar-group-title">基线与内存优化</div>
+<a class="nav-link" href="../index.html"><span class="nav-part">P0</span><span>总览与基准测试全景</span></a>
+<a class="nav-link" href="../k1-naive/"><span class="nav-part">P1</span><span>K1：朴素实现与理论下界</span></a>
+<a class="nav-link" href="../k2-coalescing/"><span class="nav-part">P2</span><span>K2：Global Memory 合并</span></a>
+<a class="nav-link active" href="../k3-smem-blocking/"><span class="nav-part">P3</span><span>K3：共享内存分块缓存</span></a>
+<div class="sidebar-group-title">分块与向量化</div>
+<a class="nav-link" href="../k4-1d-blocktiling/"><span class="nav-part">P4</span><span>K4：1D Blocktiling</span></a>
+<a class="nav-link" href="../k5-2d-blocktiling/"><span class="nav-part">P5</span><span>K5：2D Blocktiling</span></a>
+<a class="nav-link" href="../k6-vectorize/"><span class="nav-part">P6</span><span>K6：float4 向量化与转置</span></a>
+<div class="sidebar-group-title">进阶调优与前沿</div>
+<a class="nav-link" href="../k7-k8-bank-conflicts/"><span class="nav-part">P7</span><span>K7–K8：Bank Conflict 实测</span></a>
+<a class="nav-link" href="../k9-autotuning/"><span class="nav-part">P8</span><span>K9：模板化自动调优</span></a>
+<a class="nav-link" href="../k10-warptiling/"><span class="nav-part">P9</span><span>K10：Warptiling 三级分块</span></a>
+<a class="nav-link" href="../k11-k12-double-buffering/"><span class="nav-part">P10</span><span>K11–K12：双缓冲与前沿延伸</span></a></aside>
+    <main class="article-wrap">
+      <header class="chapter-header">
+        <div class="chapter-kicker">Part 3 · 完整译文版</div>
+        <h1 class="chapter-title">Kernel 3：Shared Memory Cache-Blocking 与 Occupancy 计算</h1>
+        <p class="chapter-subtitle">2,980 GFLOP/s（12.8% cuBLAS）：片上 SRAM 复用、SM 占用率公式与 Profiler 停顿剖析</p>
+        <div class="chapter-meta">
+          <span>原著：<a href="https://github.com/siboehm/SGEMM_CUDA" target="_blank" rel="noopener">siboehm/SGEMM_CUDA ↗</a></span>
+          <span>·</span>
+          <a href="../guide/k3-smem-blocking/">切换至交互精学版 →</a>
+        </div>
+      </header>
+      <article class="prose"><p>本节完整译自 Simon Boehm 原文 <em>Kernel 3: Shared Memory Cache-Blocking</em>，并收录上游仓库 <code>src/kernels/3_kernel_shared_mem_blocking.cuh</code> 完整源码、启动配置及逐行工程注释。通过将全局内存分块搬运至片上共享内存（Shared Memory, SMEM），我们把 Kernel 3 的算力提升至上一版本的 1.5 倍，并首次系统展开 SM 占用率（Occupancy）计算与 Nsight Compute 指令级停顿（Warp Stall）剖析。</p>
+<h2 id="共享内存shared-memory与片上分块缓存">共享内存（Shared Memory）与片上分块缓存</h2>
+<p>在容量庞大的全局内存（Global Memory, GMEM）之外，GPU 在芯片内部还配备了一块容量小得多、物理位置直接集成在片上的存储区域，称为<strong>共享内存（Shared Memory，简称 SMEM）</strong>。从物理结构上看，每个流多处理器（SM）都拥有一块独立的共享内存<button type="button" class="fn-ref" id="fnref-1" data-fn="1">[1]</button><span class="fn-inline" id="fn-inline-1" hidden><strong>[注 1]</strong> 下图展示了 NVIDIA A100 GPU 上清晰的内存层次结构（来源：<a href="https://developer.nvidia.com/blog/cuda-refresher-cuda-programming-model/" target="_blank" rel="noopener">NVIDIA CUDA Refresher 博客</a>）。</span>：</p>
+<figure class="book-figure"><img src="../assets/images/memory-hierarchy-in-gpus.png" alt="A100 GPU 内存层次结构示意图（来源：NVIDIA CUDA Refresher 博客）" loading="lazy" /><figcaption>A100 GPU 内存层次结构示意图（来源：NVIDIA CUDA Refresher 博客）</figcaption></figure>
+<p>从逻辑视角看，这块共享内存会被划分给运行在该 SM 上的各个线程块（Thread Block）。这意味着同一线程块内的线程可以通过这块共享内存彼此通信与共享数据。在我使用的 RTX A6000 GPU 上，每个线程块默认最多可访问 48 KB 的共享内存<button type="button" class="fn-ref" id="fnref-2" data-fn="2">[2]</button><span class="fn-inline" id="fn-inline-2" hidden><strong>[注 2]</strong> 共享内存的容量是可配置的——可以通过缩小 L1 缓存来换取更大的共享内存空间。具体规格可参阅 <a href="https://docs.nvidia.com/cuda/cuda-c-programming-guide/index.html#compute-capability-8-x" target="_blank" rel="noopener">CUDA C Programming Guide: Compute Capability 8.x</a>。此外，借助动态共享内存（Dynamic Shared Memory）机制，单个线程块也可以使用超过 48 KB 的 SMEM。</span>。</p>
+<p>由于共享内存位于芯片内部（on-chip），它的访问延迟远低于全局内存，带宽也高得多。我没能找到针对 Ampere 架构的权威实测数据，但就 2017 年发布的 Volta 架构而言，<a href="https://arxiv.org/abs/1804.06826">这篇微架构剖析论文（Jia et al., 2018）</a>的基准测试报告显示：全局内存带宽为 <code>750 GiB/s</code>，而共享内存总带宽高达 <code>12,080 GiB/s</code><button type="button" class="fn-ref" id="fnref-3" data-fn="3">[3]</button><span class="fn-inline" id="fn-inline-3" hidden><strong>[注 3]</strong> 自 Volta 架构以来，这些量级似乎没有太大变化。NVIDIA 官方公布我所使用的 RTX A6000（Ampere 架构）的最大全局内存带宽约为 750 GB/s（标称 768 GB/s）。</span>。</p>
+<p>因此，在接下来的 Kernel 3 中，我们将先从全局内存加载矩阵 $A$ 的一个小分块（chunk）和矩阵 $B$ 的一个小分块到共享内存中，随后尽可能充分地复用这两个片上分块完成计算，而每个线程仍然负责计算输出矩阵 $C$ 中的 1 个元素。接着，我们将这两个分块分别沿 $A$ 的列方向和 $B$ 的行方向滑动，不断把局部点积结果累加到 $C$ 中，直至整条内积计算完成。</p>
+<p>这一分块滑窗过程如下图所示：</p>
+<figure class="book-figure"><img src="../assets/images/cache-blocking.png" alt="Shared Memory Cache-Blocking 分块滑窗计算示意图" loading="lazy" /><figcaption>Shared Memory Cache-Blocking 分块滑窗计算示意图</figcaption></figure>
+<p>以下是核心代码片段，其中变量命名与上图保持一一对应<button type="button" class="fn-ref" id="fnref-4" data-fn="4">[4]</button><span class="fn-inline" id="fn-inline-4" hidden><strong>[注 4]</strong> 总体而言，我没有把内核写成兼容任意 $M, N, K$ 维度的形式，因为大量边界条件判断会引入视觉杂音，本身也缺乏优化层面的趣味性。为确保核函数计算结果正确，我会在多种不同矩阵尺寸下使用随机数据测试，并与 cuBLAS 的输出逐项比对验证。</span>：</p>
+<pre><code class="hljs language-cpp"><span class="hljs-comment">// 将指针推进到当前线程块负责的起始位置</span>
+A += cRow * BLOCKSIZE * K;                    <span class="hljs-comment">// row=cRow, col=0</span>
+B += cCol * BLOCKSIZE;                        <span class="hljs-comment">// row=0, col=cCol</span>
+C += cRow * BLOCKSIZE * N + cCol * BLOCKSIZE; <span class="hljs-comment">// row=cRow, col=cCol</span>
+
+<span class="hljs-type">float</span> tmp = <span class="hljs-number">0.0</span>;
+<span class="hljs-comment">// 外层循环沿 A 的列方向与 B 的行方向推进分块，直至算完 C 的完整结果</span>
+<span class="hljs-keyword">for</span> (<span class="hljs-type">int</span> bkIdx = <span class="hljs-number">0</span>; bkIdx &lt; K; bkIdx += BLOCKSIZE) {
+  <span class="hljs-comment">// 每个线程负责将 A 和 B 的各 1 个元素从全局内存搬运至共享内存</span>
+  <span class="hljs-comment">// 令 threadCol (=threadIdx.x % BLOCKSIZE) 作为最内层连续索引，</span>
+  <span class="hljs-comment">// 从而保证全局内存访存合并（Coalescing）</span>
+  As[threadRow * BLOCKSIZE + threadCol] = A[threadRow * K + threadCol];
+  Bs[threadRow * BLOCKSIZE + threadCol] = B[threadRow * N + threadCol];
+
+  <span class="hljs-comment">// 阻塞当前线程块内所有线程，直到片上缓存分块全部加载完毕</span>
+  __syncthreads();
+
+  <span class="hljs-comment">// 将全局内存指针推进到下一个分块</span>
+  A += BLOCKSIZE;
+  B += BLOCKSIZE * N;
+
+  <span class="hljs-comment">// 在当前已缓存的片上分块上执行局部点积</span>
+  <span class="hljs-keyword">for</span> (<span class="hljs-type">int</span> dotIdx = <span class="hljs-number">0</span>; dotIdx &lt; BLOCKSIZE; ++dotIdx) {
+    tmp += As[threadRow * BLOCKSIZE + dotIdx] *
+           Bs[dotIdx * BLOCKSIZE + threadCol];
+  }
+  <span class="hljs-comment">// 末尾必须再次同步，防止跑得快的线程提前把下一分块覆写进缓存，</span>
+  <span class="hljs-comment">// 而慢线程尚未读取完当前分块的数据</span>
+  __syncthreads();
+}
+C[threadRow * N + threadCol] =
+    alpha * tmp + beta * C[threadRow * N + threadCol];
+</code></pre>
+<p>这个内核达到了约 <code>2200 GFLOPS</code> 的性能，相比上一版本（Kernel 2）提升了 50%<button type="button" class="fn-ref" id="fnref-5" data-fn="5">[5]</button><span class="fn-inline" id="fn-inline-5" hidden><strong>[注 5]</strong> 之所以只提升了 50%，部分原因在于上一版内核（Kernel 2）实际上已经具备了相当可观的 L1 缓存命中率。注：在作者后续更新的仓库 README（CUDA 12 / RTX A6000, $4096^3$）基准测试中，Kernel 2 为 <code>1,986.5 GFLOP/s</code>，Kernel 3 为 <code>2,980.3 GFLOP/s</code>（占 cuBLAS 的 12.8%），相对提升幅度同样恰好为 50%。</span>。然而，距离这颗 GPU 约 <code>30 TFLOPs</code> 的理论算力峰值仍然相去甚远。这一点在下面的 Roofline 性能分析图中一目了然<button type="button" class="fn-ref" id="fnref-6" data-fn="6">[6]</button><span class="fn-inline" id="fn-inline-6" hidden><strong>[注 6]</strong> 请注意，我们这个内核实际达到的显存带宽甚至高于 cuBLAS。但由于我们每从显存加载 1 字节数据所执行的计算量少得多（即算术强度更低），最终整体算力表现仍然远远落后于 cuBLAS。</span>：</p>
+<figure class="book-figure"><img src="../assets/images/roofline_kernel_3.png" alt="Kernel 3 的 Roofline 性能分析图" loading="lazy" /><figcaption>Kernel 3 的 Roofline 性能分析图</figcaption></figure>
+<p>在 <code>CHUNKSIZE</code>（即 <code>BLOCKSIZE</code>）取 32 时，该内核每个线程块消耗的共享内存空间为 <code>2 * 32 * 32 * 4 B = 8 KB</code><button type="button" class="fn-ref" id="fnref-7" data-fn="7">[7]</button><span class="fn-inline" id="fn-inline-7" hidden><strong>[注 7]</strong> 这一资源占用信息也可以通过在编译时添加 <code>--ptxas-options=-v</code> 选项直接获取，编译器输出为：<code>Used 37 registers, 8192 bytes smem, 400 bytes cmem[0]</code>。</span>。我的 RTX A6000 GPU 允许每个线程块最多使用 48 KB 共享内存，因此我们离这一单块上限还很远。</p>
+<p>不过，没有用满 48 KB 未必是坏事，因为增大单线程块的共享内存占用存在明显的代价。每个流多处理器（SM）总共最多只有 100 KB 的共享内存可用。这意味着，如果我们把内核改成用满每个线程块 48 KB 的共享内存上限，那么每个 SM 同时最多只能常驻加载 2 个线程块。用 CUDA 术语来说，增大单线程块的共享内存用量会降低 <strong><a href="https://docs.nvidia.com/cuda/cuda-c-best-practices-guide/index.html#occupancy">占用率（Occupancy）</a></strong>。占用率的定义是：<strong>每个 SM 上当前活跃的 Warp 数量，与该 SM 硬件支持的最大活跃 Warp 数量之比</strong>。</p>
+<p>高占用率之所以重要，是因为它能为我们提供更大的“可发射指令池（pool of issue-able instructions）”，从而有效隐藏硬件操作的高延迟<button type="button" class="fn-ref" id="fnref-8" data-fn="8">[8]</button><span class="fn-inline" id="fn-inline-8" hidden><strong>[注 8]</strong> 在 GPU 上，像 FMA 这样的算术指令延迟为 4 个时钟周期，在 1.5 GHz 主频下约合 2.6 ns。作为对比，现代 x86 CPU 上的 FMA 延迟为 6 个时钟周期，但在 3.5 GHz 主频下仅为 1.8 ns。</span>。制约一个 SM 上能同时驻留多少活跃线程块的主要资源上限有三项：<strong>寄存器数量（register count）</strong>、<strong>Warp 数量（warp count）</strong>以及 <strong>共享内存容量（SMEM capacity）</strong>。下面我们就以当前的 Kernel 3 为例做一次完整的占用率计算。</p>
+<h2 id="kernel-3-的-occupancy占用率计算">Kernel 3 的 Occupancy（占用率）计算</h2>
+<p>下表列出了通过 <code>cudaGetDeviceProperties</code> API 获取的本机 GPU 相关硬件规格（表中的 Multiprocessor 即前文提到的 SM）<button type="button" class="fn-ref" id="fnref-9" data-fn="9">[9]</button><span class="fn-inline" id="fn-inline-9" hidden><strong>[注 9]</strong> 共享内存容量可通过名为 <code>SharedMemoryCarveout</code> 的特性进行配置。Ampere 架构上的“统一数据缓存（Unified Data Cache）”会被切分为 L1 缓存和共享内存两部分，因此我们可以减少共享内存配额来换取更大的 L1 缓存，反之亦然。</span>：</p>
+<div class="table-wrap"><table>
+<thead>
+<tr>
+<th>硬件指标（Metric）</th>
+<th>数值（Value）</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>型号（Name）</td>
+<td>NVIDIA RTX A6000</td>
+</tr>
+<tr>
+<td>计算能力（Compute Capability）</td>
+<td>8.6</td>
+</tr>
+<tr>
+<td>单 Block 最大线程数（max threads per block）</td>
+<td>1024</td>
+</tr>
+<tr>
+<td>单 SM 最大线程数（max threads per multiprocessor）</td>
+<td>1536</td>
+</tr>
+<tr>
+<td>单 Warp 线程数（threads per warp）</td>
+<td>32</td>
+</tr>
+<tr>
+<td>Warp 分配粒度（warp allocation granularity）</td>
+<td>4</td>
+</tr>
+<tr>
+<td>单 Block 最大寄存器数（max regs per block）</td>
+<td>65536</td>
+</tr>
+<tr>
+<td>单 SM 最大寄存器数（max regs per multiprocessor）</td>
+<td>65536</td>
+</tr>
+<tr>
+<td>寄存器分配单元大小（reg allocation unit size）</td>
+<td>256</td>
+</tr>
+<tr>
+<td>寄存器分配粒度（reg allocation granularity）</td>
+<td>warp</td>
+</tr>
+<tr>
+<td>全局显存总量（total global mem）</td>
+<td>48685 MB</td>
+</tr>
+<tr>
+<td>单 Block 最大共享内存（max shared mem per block）</td>
+<td>48 KB</td>
+</tr>
+<tr>
+<td>CUDA 运行时单 Block 共享内存开销（CUDA runtime shared mem overhead per block）</td>
+<td>1024 B</td>
+</tr>
+<tr>
+<td>单 SM 最大共享内存（shared mem per multiprocessor）</td>
+<td>102400 B</td>
+</tr>
+<tr>
+<td>SM 数量（multiprocessor count）</td>
+<td>84</td>
+</tr>
+<tr>
+<td>单 SM 最大 Warp 数（max warps per multiprocessor）</td>
+<td>48</td>
+</tr>
+</tbody>
+</table></div>
+<p>以下是 Kernel 3 本身的资源需求：</p>
+<div class="table-wrap"><table>
+<thead>
+<tr>
+<th>内核资源需求</th>
+<th>数值</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>每线程寄存器数（Registers per Thread）</td>
+<td>37</td>
+</tr>
+<tr>
+<td>每 Block 共享内存（SMEM per Block）</td>
+<td>8192 B</td>
+</tr>
+<tr>
+<td>每 Block 线程数（Threads per Block）</td>
+<td>1024</td>
+</tr>
+</tbody>
+</table></div>
+<p>计算任务是以 <strong>Block（线程块）</strong> 为粒度调度到各个 SM 上的。只要 SM 剩余硬件资源足够容纳，它就会继续加载更多 Block。下面分三项资源逐一计算上限<button type="button" class="fn-ref" id="fnref-10" data-fn="10">[10]</button><span class="fn-inline" id="fn-inline-10" hidden><strong>[注 10]</strong> 我在网上找到了大量官方和非官方的占用率计算器，但并没有找到官方明文给出的完整计算公式。下面的结果是准确的（我已用 NVIDIA 官方工具核对一致），不过在诸如取整规则的应用细节上可能存在细微出入。</span>：</p>
+<ul>
+<li><strong>共享内存（Shared Memory）</strong>：每个 Block 需占用 <code>8192 B</code> 用户共享内存 + <code>1024 B</code> CUDA 运行时开销 = <code>9216 B/Block</code>。按每 SM 共 <code>102400 B</code> 计算：$\frac{102400}{9216} = 11.11 \implies$ 上限为 <strong>11 个 Block</strong>。</li>
+<li><strong>线程数（Threads）</strong>：每个 Block 包含 <code>1024</code> 个线程，而每个 SM 最多容纳 <code>1536</code> 个线程 $\implies$ 上限为 <strong>1 个 Block</strong>。</li>
+<li><strong>寄存器（Registers）</strong>：每线程 37 个寄存器 $\times$ 每 Warp 32 线程 = <code>1184</code> 个寄存器/Warp。由于寄存器在 Warp 级别以 <code>256</code> 为分配粒度，因此必须向上取整至 <code>1280</code> 个寄存器/Warp。每个 Block 有 $1024 / 32 = 32$ 个 Warp，故单 Block 共消耗 $1280 \times 32 = 40960$ 个寄存器。单 SM 最大寄存器数为 <code>65536</code> $\implies$ 上限为 <strong>1 个 Block</strong><button type="button" class="fn-ref" id="fnref-11" data-fn="11">[11]</button><span class="fn-inline" id="fn-inline-11" hidden><strong>[注 11]</strong> 令人颇感意外的是，寄存器文件（Register File）的容量竟然比共享内存还要大！每个 Block 最多能用 48 KB 共享内存，但寄存器空间高达 $65536 \times 4\text{ B} = 262\text{ KB}$（精确为 256 KiB）。</span>。</li>
+</ul>
+<p>综上，Kernel 3 同时受限于<strong>单 Block 线程数</strong>和<strong>每线程寄存器数</strong>。每个 SM 最多只能加载 1 个 Block，最终得到的占用率为：</p>
+<p>\[\text{Occupancy} = \frac{32\text{ active warps}}{48\text{ max active warps}} \approx 66\%\quad (66.7\%)\]</p>
+<h2 id="profiler-剖析指令构成与-mio-throttle-停顿">Profiler 剖析：指令构成与 MIO Throttle 停顿</h2>
+<p><code>66%</code> 的占用率其实并不算差，因此占用率不足并不能解释为何我们的内核运行得如此缓慢<button type="button" class="fn-ref" id="fnref-12" data-fn="12">[12]</button><span class="fn-inline" id="fn-inline-12" hidden><strong>[注 12]</strong> 从 cuBLAS 达到约 <code>245 FLOPs/Byte</code> 这一观测事实可知，我们的内核完全有潜力向高算术强度（AI）方向优化。而在极高算术强度和极低算术强度这两种区间内，都并不需要高占用率就能打满峰值吞吐。有关这一现象的详细理论分析，可参阅 <a href="https://www2.eecs.berkeley.edu/Pubs/TechRpts/2016/EECS-2016-143.pdf" target="_blank" rel="noopener">V. Volkov 的博士论文</a>中关于“尖点行为（cusp behaviour）”的论述。</span>：</p>
+<figure class="book-figure"><img src="../assets/images/Cusp_behaviour.png" alt="V. Volkov 博士论文中的算术强度与占用率“尖点行为（Cusp Behaviour）”曲线" loading="lazy" /><figcaption>V. Volkov 博士论文中的算术强度与占用率“尖点行为（Cusp Behaviour）”曲线</figcaption></figure>
+<p>借助 Profiler（Nsight Compute）我们可以找到关键线索。首先观察内核实际执行的指令构成（Instruction Mix），可以看到绝大部分指令都是内存加载指令<button type="button" class="fn-ref" id="fnref-13" data-fn="13">[13]</button><span class="fn-inline" id="fn-inline-13" hidden><strong>[注 13]</strong> <code>LDS</code> 表示共享内存加载（Load from Shared Memory）指令；<code>FMA</code> 是融合乘加（Fused Multiply-Add）指令；<code>IADD3</code> 是“三输入整数加法（3-input integer addition）”指令，主要用于沿 $K$ 维度推进内存指针。</span>：</p>
+<figure class="book-figure"><img src="../assets/images/kernel_3_profiler_instr_mix.png" alt="Nsight Compute 采集的 Kernel 3 执行指令构成统计" loading="lazy" /><figcaption>Nsight Compute 采集的 Kernel 3 执行指令构成统计</figcaption></figure>
+<p>我们内层循环编译出的 PTX 汇编代码如下（参见作者原文的 Godbolt 汇编链接）：</p>
+<pre><code class="hljs language-cpp">ld.shared.f32   %f91, [%r8<span class="hljs-number">+3456</span>];
+ld.shared.f32   %f92, [%r7<span class="hljs-number">+108</span>];
+fma.rn.f32      %f93, %f92, %f91, %f90;
+</code></pre>
+<p>这非常不理想：内存加载指令的延迟必然显著高于一条简单的 FMA 算术指令，更何况我们早就知道矩阵乘法理应是一个<strong>计算受限（compute-bound）</strong>的内核。当我们查看 Profiler 对 Warp 状态的采样统计时，这种负面影响立刻暴露无遗——下图量化了每执行一条指令时，Warp 在各种状态下平均耗费的时钟周期数<button type="button" class="fn-ref" id="fnref-14" data-fn="14">[14]</button><span class="fn-inline" id="fn-inline-14" hidden><strong>[注 14]</strong> <code>Stall Not Selected</code> 表示该 Warp 实际上已经处于就绪可调度状态，但调度器在该周期选择了另一个同样就绪的 Warp。这进一步印证了我们之前的判断：当前瓶颈并不在于占用率不足。</span>：</p>
+<figure class="book-figure"><img src="../assets/images/kernel_3_profiler_warp_stalls.png" alt="Nsight Compute 采集的 Kernel 3 Warp 停顿状态采样分布" loading="lazy" /><figcaption>Nsight Compute 采集的 Kernel 3 Warp 停顿状态采样分布</figcaption></figure>
+<p>各项停顿状态的具体含义记录在 NVIDIA 官方的 <a href="https://docs.nvidia.com/nsight-compute/ProfilingGuide/index.html#metrics-reference">Kernel Profiling Guide</a> 中。针对排名第一的 <code>Stall MIO Throttle</code>，文档的解释如下：</p>
+<blockquote>
+<p>Warp 因等待 MIO（Memory Input/Output）指令队列出现空位而被停顿。当 MIO 流水线处于极高负载时，该项停顿指标会显著升高；MIO 流水线负责处理的指令包括特殊数学函数指令（SFU）、动态分支指令以及<strong>共享内存指令</strong>。</p>
+</blockquote>
+<p>我们的内核既没有使用特殊数学指令，也没有使用动态分支，因此真相已经水落石出：<strong>我们的线程束正大量停顿在等待共享内存（SMEM）访问队列消化与返回上</strong>。</p>
+<p>那么，怎样才能让内核发射更少的 SMEM 访问指令呢？一种直接而有效的方法是：<strong>让每个线程不再只计算 1 个输出元素，而是同时计算多个输出元素</strong>，从而把更多的数据复用与计算留在寄存器（Registers）中完成，减少对 SMEM 的依赖。这正是下一章 Kernel 4（1D Blocktiling）的核心思路。</p>
+<h2 id="完整源码参考srckernels3kernelsharedmemblockingcuh">完整源码参考：<code>src/kernels/3_kernel_shared_mem_blocking.cuh</code></h2>
+<p>以下为上游仓库 <code>siboehm/SGEMM_CUDA</code> 中 Kernel 3 的完整核函数源码（原样收录）：</p>
+<pre><code class="hljs language-cpp"><span class="hljs-meta">#<span class="hljs-keyword">pragma</span> once</span>
+
+<span class="hljs-meta">#<span class="hljs-keyword">include</span> <span class="hljs-string">&lt;algorithm&gt;</span></span>
+<span class="hljs-meta">#<span class="hljs-keyword">include</span> <span class="hljs-string">&lt;cstdio&gt;</span></span>
+<span class="hljs-meta">#<span class="hljs-keyword">include</span> <span class="hljs-string">&lt;cstdlib&gt;</span></span>
+<span class="hljs-meta">#<span class="hljs-keyword">include</span> <span class="hljs-string">&lt;cublas_v2.h&gt;</span></span>
+<span class="hljs-meta">#<span class="hljs-keyword">include</span> <span class="hljs-string">&lt;cuda_runtime.h&gt;</span></span>
+
+<span class="hljs-meta">#<span class="hljs-keyword">define</span> CEIL_DIV(M, N) (((M) + (N)-1) / (N))</span>
+
+<span class="hljs-keyword">template</span> &lt;<span class="hljs-type">const</span> <span class="hljs-type">int</span> BLOCKSIZE&gt;
+<span class="hljs-function">__global__ <span class="hljs-type">void</span> <span class="hljs-title">sgemm_shared_mem_block</span><span class="hljs-params">(<span class="hljs-type">int</span> M, <span class="hljs-type">int</span> N, <span class="hljs-type">int</span> K, <span class="hljs-type">float</span> alpha,
+                                       <span class="hljs-type">const</span> <span class="hljs-type">float</span> *A, <span class="hljs-type">const</span> <span class="hljs-type">float</span> *B,
+                                       <span class="hljs-type">float</span> beta, <span class="hljs-type">float</span> *C)</span> </span>{
+  <span class="hljs-comment">// the output block that we want to compute in this threadblock</span>
+  <span class="hljs-type">const</span> uint cRow = blockIdx.x;
+  <span class="hljs-type">const</span> uint cCol = blockIdx.y;
+
+  <span class="hljs-comment">// allocate buffer for current block in fast shared mem</span>
+  <span class="hljs-comment">// shared mem is shared between all threads in a block</span>
+  __shared__ <span class="hljs-type">float</span> As[BLOCKSIZE * BLOCKSIZE];
+  __shared__ <span class="hljs-type">float</span> Bs[BLOCKSIZE * BLOCKSIZE];
+
+  <span class="hljs-comment">// the inner row &amp; col that we&#x27;re accessing in this thread</span>
+  <span class="hljs-type">const</span> uint threadCol = threadIdx.x % BLOCKSIZE;
+  <span class="hljs-type">const</span> uint threadRow = threadIdx.x / BLOCKSIZE;
+
+  <span class="hljs-comment">// advance pointers to the starting positions</span>
+  A += cRow * BLOCKSIZE * K;                    <span class="hljs-comment">// row=cRow, col=0</span>
+  B += cCol * BLOCKSIZE;                        <span class="hljs-comment">// row=0, col=cCol</span>
+  C += cRow * BLOCKSIZE * N + cCol * BLOCKSIZE; <span class="hljs-comment">// row=cRow, col=cCol</span>
+
+  <span class="hljs-type">float</span> tmp = <span class="hljs-number">0.0</span>;
+  <span class="hljs-keyword">for</span> (<span class="hljs-type">int</span> bkIdx = <span class="hljs-number">0</span>; bkIdx &lt; K; bkIdx += BLOCKSIZE) {
+    <span class="hljs-comment">// Have each thread load one of the elements in A &amp; B</span>
+    <span class="hljs-comment">// Make the threadCol (=threadIdx.x) the consecutive index</span>
+    <span class="hljs-comment">// to allow global memory access coalescing</span>
+    As[threadRow * BLOCKSIZE + threadCol] = A[threadRow * K + threadCol];
+    Bs[threadRow * BLOCKSIZE + threadCol] = B[threadRow * N + threadCol];
+
+    <span class="hljs-comment">// block threads in this block until cache is fully populated</span>
+    __syncthreads();
+    A += BLOCKSIZE;
+    B += BLOCKSIZE * N;
+
+    <span class="hljs-comment">// execute the dotproduct on the currently cached block</span>
+    <span class="hljs-keyword">for</span> (<span class="hljs-type">int</span> dotIdx = <span class="hljs-number">0</span>; dotIdx &lt; BLOCKSIZE; ++dotIdx) {
+      tmp += As[threadRow * BLOCKSIZE + dotIdx] *
+             Bs[dotIdx * BLOCKSIZE + threadCol];
+    }
+    <span class="hljs-comment">// need to sync again at the end, to avoid faster threads</span>
+    <span class="hljs-comment">// fetching the next block into the cache before slower threads are done</span>
+    __syncthreads();
+  }
+  C[threadRow * N + threadCol] =
+      alpha * tmp + beta * C[threadRow * N + threadCol];
+}
+</code></pre>
+<p>同时附上 <code>src/runner.cu</code> 中对应的 Host 端启动封装代码：</p>
+<pre><code class="hljs language-cpp"><span class="hljs-function"><span class="hljs-type">void</span> <span class="hljs-title">run_sgemm_shared_mem_block</span><span class="hljs-params">(<span class="hljs-type">int</span> M, <span class="hljs-type">int</span> N, <span class="hljs-type">int</span> K, <span class="hljs-type">float</span> alpha, <span class="hljs-type">float</span> *A,
+                                <span class="hljs-type">float</span> *B, <span class="hljs-type">float</span> beta, <span class="hljs-type">float</span> *C)</span> </span>{
+  <span class="hljs-function">dim3 <span class="hljs-title">gridDim</span><span class="hljs-params">(CEIL_DIV(M, <span class="hljs-number">32</span>), CEIL_DIV(N, <span class="hljs-number">32</span>))</span></span>;
+  <span class="hljs-function">dim3 <span class="hljs-title">blockDim</span><span class="hljs-params">(<span class="hljs-number">32</span> * <span class="hljs-number">32</span>)</span></span>;
+  <span class="hljs-comment">// L1 cache becomes useless, since we access GMEM only via SMEM, so we carve</span>
+  <span class="hljs-comment">// out all of L1 to SMEM. This doesn&#x27;t currently make a difference, since</span>
+  <span class="hljs-comment">// occupancy is limited by reg and thread count, but it&#x27;s good to do anyway.</span>
+  <span class="hljs-built_in">cudaFuncSetAttribute</span>(sgemm_shared_mem_block&lt;<span class="hljs-number">32</span>&gt;,
+                       cudaFuncAttributePreferredSharedMemoryCarveout,
+                       cudaSharedmemCarveoutMaxShared);
+  sgemm_shared_mem_block&lt;<span class="hljs-number">32</span>&gt;
+      &lt;&lt;&lt;gridDim, blockDim&gt;&gt;&gt;(M, N, K, alpha, A, B, beta, C);
+}
+</code></pre>
+<h3 id="源码逐段工程注释">源码逐段工程注释</h3>
+<ol>
+<li><strong>网格与一维线程块映射（第 15–26 行 &amp; <code>runner.cu</code>）</strong>：
+<ul>
+<li><code>gridDim</code> 按 <code>(CEIL_DIV(M, 32), CEIL_DIV(N, 32))</code> 划分，<code>cRow = blockIdx.x</code> 对应输出分块的行索引，<code>cCol = blockIdx.y</code> 对应列索引。</li>
+<li><code>blockDim</code> 采用一维 <code>1024</code>（<code>32 * 32</code>）线程，在核函数内通过 <code>threadCol = threadIdx.x % 32</code>、<code>threadRow = threadIdx.x / 32</code> 映射回 $32 \times 32$ 逻辑二维坐标。当 <code>BLOCKSIZE = 32</code> 为编译期模板常量时，编译器会将 <code>% 32</code> 和 <code>/ 32</code> 自动优化为位与（<code>&amp; 31</code>）与右移（<code>&gt;&gt; 5</code>），完全避免昂贵的整数除法。</li>
+</ul>
+</li>
+<li><strong>静态共享内存声明（第 20–21 行）</strong>：
+<ul>
+<li><code>__shared__ float As[BLOCKSIZE * BLOCKSIZE]</code> 与 <code>Bs[BLOCKSIZE * BLOCKSIZE]</code> 各自占据 $32 \times 32 \times 4 = 4096\text{ B}$，合计 <code>8192 B</code>，与 <code>--ptxas-options=-v</code> 报告完全一致。</li>
+</ul>
+</li>
+<li><strong>指针基址预偏移（第 29–31 行）</strong>：
+<ul>
+<li>提前将 <code>A</code>、<code>B</code>、<code>C</code> 指针移动到当前 Block 负责的起始切片坐标，既简化了循环体内的寻址表达式，也减少了循环内部的整数乘加指令。</li>
+</ul>
+</li>
+<li><strong>合并访存协同搬运（第 38–39 行）</strong>：
+<ul>
+<li>同一 Warp 的 32 个线程拥有相同的 <code>threadRow</code>，且 <code>threadCol</code> 从 <code>0</code> 连续递增到 <code>31</code>。因此 <code>A[threadRow * K + threadCol]</code> 与 <code>B[threadRow * N + threadCol]</code> 均沿行主序内存的连续地址访问，触发完美的 128 B 合并全局内存事务（Global Memory Coalescing）。</li>
+</ul>
+</li>
+<li><strong>双屏障同步（第 42 行与第 53 行）</strong>：
+<ul>
+<li>第 1 次 <code>__syncthreads()</code> 消除<strong>写后读（RAW）</strong>冒险，确保所有线程将当前 $32 \times 32$ 块写入 <code>As</code>/<code>Bs</code> 后，才进入点积读取循环。</li>
+<li>第 2 次 <code>__syncthreads()</code> 消除<strong>读后写（WAR）</strong>冒险，防止执行较快的 Warp 提前进入下一轮 <code>bkIdx</code> 迭代并覆写 <code>As</code>/<code>Bs</code>，污染慢速 Warp 仍在读取的数据。</li>
+</ul>
+</li>
+<li><strong>L1/SMEM 统一缓存配额设置（<code>runner.cu</code>）</strong>：
+<ul>
+<li><code>cudaFuncSetAttribute(..., cudaFuncAttributePreferredSharedMemoryCarveout, cudaSharedmemCarveoutMaxShared)</code> 将 GA102 的 128 KB 统一片上缓存尽可能划分给共享内存（最高 100 KB）。正如注释所述，由于当前占用率卡在线程数和寄存器数上，该设置对 K3 暂无直接提速，但属于编写 SMEM 密集型内核的良好习惯。</li>
+</ul>
+</li>
+</ol>
+</article>
+      <section class="endnotes-section" id="footnotes"><h2>本节注释</h2><ol><li id="fn-1">下图展示了 NVIDIA A100 GPU 上清晰的内存层次结构（来源：<a href="https://developer.nvidia.com/blog/cuda-refresher-cuda-programming-model/" target="_blank" rel="noopener">NVIDIA CUDA Refresher 博客</a>）。 <a class="fn-back" href="#fnref-1">↩ 返回正文</a></li><li id="fn-2">共享内存的容量是可配置的——可以通过缩小 L1 缓存来换取更大的共享内存空间。具体规格可参阅 <a href="https://docs.nvidia.com/cuda/cuda-c-programming-guide/index.html#compute-capability-8-x" target="_blank" rel="noopener">CUDA C Programming Guide: Compute Capability 8.x</a>。此外，借助动态共享内存（Dynamic Shared Memory）机制，单个线程块也可以使用超过 48 KB 的 SMEM。 <a class="fn-back" href="#fnref-2">↩ 返回正文</a></li><li id="fn-3">自 Volta 架构以来，这些量级似乎没有太大变化。NVIDIA 官方公布我所使用的 RTX A6000（Ampere 架构）的最大全局内存带宽约为 750 GB/s（标称 768 GB/s）。 <a class="fn-back" href="#fnref-3">↩ 返回正文</a></li><li id="fn-4">总体而言，我没有把内核写成兼容任意 $M, N, K$ 维度的形式，因为大量边界条件判断会引入视觉杂音，本身也缺乏优化层面的趣味性。为确保核函数计算结果正确，我会在多种不同矩阵尺寸下使用随机数据测试，并与 cuBLAS 的输出逐项比对验证。 <a class="fn-back" href="#fnref-4">↩ 返回正文</a></li><li id="fn-5">之所以只提升了 50%，部分原因在于上一版内核（Kernel 2）实际上已经具备了相当可观的 L1 缓存命中率。注：在作者后续更新的仓库 README（CUDA 12 / RTX A6000, $4096^3$）基准测试中，Kernel 2 为 <code>1,986.5 GFLOP/s</code>，Kernel 3 为 <code>2,980.3 GFLOP/s</code>（占 cuBLAS 的 12.8%），相对提升幅度同样恰好为 50%。 <a class="fn-back" href="#fnref-5">↩ 返回正文</a></li><li id="fn-6">请注意，我们这个内核实际达到的显存带宽甚至高于 cuBLAS。但由于我们每从显存加载 1 字节数据所执行的计算量少得多（即算术强度更低），最终整体算力表现仍然远远落后于 cuBLAS。 <a class="fn-back" href="#fnref-6">↩ 返回正文</a></li><li id="fn-7">这一资源占用信息也可以通过在编译时添加 <code>--ptxas-options=-v</code> 选项直接获取，编译器输出为：<code>Used 37 registers, 8192 bytes smem, 400 bytes cmem[0]</code>。 <a class="fn-back" href="#fnref-7">↩ 返回正文</a></li><li id="fn-8">在 GPU 上，像 FMA 这样的算术指令延迟为 4 个时钟周期，在 1.5 GHz 主频下约合 2.6 ns。作为对比，现代 x86 CPU 上的 FMA 延迟为 6 个时钟周期，但在 3.5 GHz 主频下仅为 1.8 ns。 <a class="fn-back" href="#fnref-8">↩ 返回正文</a></li><li id="fn-9">共享内存容量可通过名为 <code>SharedMemoryCarveout</code> 的特性进行配置。Ampere 架构上的“统一数据缓存（Unified Data Cache）”会被切分为 L1 缓存和共享内存两部分，因此我们可以减少共享内存配额来换取更大的 L1 缓存，反之亦然。 <a class="fn-back" href="#fnref-9">↩ 返回正文</a></li><li id="fn-10">我在网上找到了大量官方和非官方的占用率计算器，但并没有找到官方明文给出的完整计算公式。下面的结果是准确的（我已用 NVIDIA 官方工具核对一致），不过在诸如取整规则的应用细节上可能存在细微出入。 <a class="fn-back" href="#fnref-10">↩ 返回正文</a></li><li id="fn-11">令人颇感意外的是，寄存器文件（Register File）的容量竟然比共享内存还要大！每个 Block 最多能用 48 KB 共享内存，但寄存器空间高达 $65536 \times 4\text{ B} = 262\text{ KB}$（精确为 256 KiB）。 <a class="fn-back" href="#fnref-11">↩ 返回正文</a></li><li id="fn-12">从 cuBLAS 达到约 <code>245 FLOPs/Byte</code> 这一观测事实可知，我们的内核完全有潜力向高算术强度（AI）方向优化。而在极高算术强度和极低算术强度这两种区间内，都并不需要高占用率就能打满峰值吞吐。有关这一现象的详细理论分析，可参阅 <a href="https://www2.eecs.berkeley.edu/Pubs/TechRpts/2016/EECS-2016-143.pdf" target="_blank" rel="noopener">V. Volkov 的博士论文</a>中关于“尖点行为（cusp behaviour）”的论述。 <a class="fn-back" href="#fnref-12">↩ 返回正文</a></li><li id="fn-13"><code>LDS</code> 表示共享内存加载（Load from Shared Memory）指令；<code>FMA</code> 是融合乘加（Fused Multiply-Add）指令；<code>IADD3</code> 是“三输入整数加法（3-input integer addition）”指令，主要用于沿 $K$ 维度推进内存指针。 <a class="fn-back" href="#fnref-13">↩ 返回正文</a></li><li id="fn-14"><code>Stall Not Selected</code> 表示该 Warp 实际上已经处于就绪可调度状态，但调度器在该周期选择了另一个同样就绪的 Warp。这进一步印证了我们之前的判断：当前瓶颈并不在于占用率不足。 <a class="fn-back" href="#fnref-14">↩ 返回正文</a></li></ol></section>
+      <nav class="chapter-pager" aria-label="章节导航">
+        <a class="pager-card prev" href="../k2-coalescing/"><span class="pager-dir">← 上一章 (Part 2)</span><span class="pager-title">K2：Global Memory 合并</span></a>
+        <a class="pager-card next" href="../k4-1d-blocktiling/"><span class="pager-dir">下一章 (Part 4) →</span><span class="pager-title">K4：1D Blocktiling</span></a>
+      </nav>
+    </main>
+    <aside class="toc-sidebar" aria-label="本页目录"><div class="toc-title">本页目录</div><ul class="toc-list"><li class="toc-h2"><a href="#共享内存shared-memory与片上分块缓存">共享内存（Shared Memory）与片上分块缓存</a></li><li class="toc-h2"><a href="#kernel-3-的-occupancy占用率计算">Kernel 3 的 Occupancy（占用率）计算</a></li><li class="toc-h2"><a href="#profiler-剖析指令构成与-mio-throttle-停顿">Profiler 剖析：指令构成与 MIO Throttle 停顿</a></li><li class="toc-h2"><a href="#完整源码参考srckernels3kernelsharedmemblockingcuh">完整源码参考：src/kernels/3_kernel_shared_mem_blocking.cuh</a></li><li class="toc-h3"><a href="#源码逐段工程注释">源码逐段工程注释</a></li></ul></aside>
+  </div>
+  <div class="lightbox" id="imgLightbox" hidden><img id="lightboxImg" src="" alt="" /></div>
+  <script src="../assets/app.js"></script>
+  
+</body>
+</html>

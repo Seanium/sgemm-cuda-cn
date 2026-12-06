@@ -1,0 +1,307 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Kernel 5：2D Blocktiling 与寄存器外积算术强度最大化 · 完整译文版 · SGEMM_CUDA</title>
+  <meta name="description" content="15,971 GFLOP/s（68.7% cuBLAS）：8×8 寄存器累加阵列如何将访存/计算比压至极致" />
+  <link rel="stylesheet" href="../assets/styles.css" />
+  <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/highlight.js@11.10.0/styles/github-dark.min.css" />
+  <script>
+    window.MathJax = {
+      tex: { inlineMath: [['$', '$'], ['\\(', '\\)']], displayMath: [['$$', '$$'], ['\\[', '\\]']], processEscapes: true, tags: 'ams' },
+      options: { skipHtmlTags: ['script', 'noscript', 'style', 'textarea', 'pre', 'code'] }
+    };
+  </script>
+  <script id="MathJax-script" async src="https://cdn.jsdelivr.net/npm/mathjax@3/es5/tex-mml-chtml.js"></script>
+</head>
+<body>
+  <div class="progress-bar" id="readProgress"></div>
+  <header class="site-header">
+    <div class="header-left">
+      <button type="button" class="menu-btn" id="menuToggle" aria-label="打开章节目录">☰</button>
+      <a class="brand" href="../index.html">SGEMM_CUDA<span>完整译文版</span></a>
+    </div>
+    <div class="header-right">
+      <nav class="version-switch" aria-label="切换阅读版本">
+        <a href="../guide/k5-2d-blocktiling/" class="">交互精学版</a>
+        <a href="./" class="active">完整译文版</a>
+      </nav>
+      <a class="icon-btn" href="https://siboehm.com/articles/22/CUDA-MMM" target="_blank" rel="noopener">原著 Worklog ↗</a>
+      <a class="icon-btn" href="https://github.com/Seanium/sgemm-cuda-cn" target="_blank" rel="noopener" aria-label="GitHub 仓库" title="查看 GitHub 仓库">
+        <svg viewBox="0 0 16 16" width="16" height="16" fill="currentColor" aria-hidden="true"><path d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27.68 0 1.36.09 2 .27 1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.013 8.013 0 0016 8c0-4.42-3.58-8-8-8z"/></svg>
+      </a>
+      <button type="button" class="icon-btn" id="themeToggle">☾ 深色</button>
+    </div>
+  </header>
+  <div class="sidebar-backdrop" id="sidebarBackdrop" hidden></div>
+  <div class="page-shell">
+    <aside class="sidebar" id="sidebarNav" aria-label="全书章节导航"><div class="sidebar-group-title">基线与内存优化</div>
+<a class="nav-link" href="../index.html"><span class="nav-part">P0</span><span>总览与基准测试全景</span></a>
+<a class="nav-link" href="../k1-naive/"><span class="nav-part">P1</span><span>K1：朴素实现与理论下界</span></a>
+<a class="nav-link" href="../k2-coalescing/"><span class="nav-part">P2</span><span>K2：Global Memory 合并</span></a>
+<a class="nav-link" href="../k3-smem-blocking/"><span class="nav-part">P3</span><span>K3：共享内存分块缓存</span></a>
+<div class="sidebar-group-title">分块与向量化</div>
+<a class="nav-link" href="../k4-1d-blocktiling/"><span class="nav-part">P4</span><span>K4：1D Blocktiling</span></a>
+<a class="nav-link active" href="../k5-2d-blocktiling/"><span class="nav-part">P5</span><span>K5：2D Blocktiling</span></a>
+<a class="nav-link" href="../k6-vectorize/"><span class="nav-part">P6</span><span>K6：float4 向量化与转置</span></a>
+<div class="sidebar-group-title">进阶调优与前沿</div>
+<a class="nav-link" href="../k7-k8-bank-conflicts/"><span class="nav-part">P7</span><span>K7–K8：Bank Conflict 实测</span></a>
+<a class="nav-link" href="../k9-autotuning/"><span class="nav-part">P8</span><span>K9：模板化自动调优</span></a>
+<a class="nav-link" href="../k10-warptiling/"><span class="nav-part">P9</span><span>K10：Warptiling 三级分块</span></a>
+<a class="nav-link" href="../k11-k12-double-buffering/"><span class="nav-part">P10</span><span>K11–K12：双缓冲与前沿延伸</span></a></aside>
+    <main class="article-wrap">
+      <header class="chapter-header">
+        <div class="chapter-kicker">Part 5 · 完整译文版</div>
+        <h1 class="chapter-title">Kernel 5：2D Blocktiling 与寄存器外积算术强度最大化</h1>
+        <p class="chapter-subtitle">15,971 GFLOP/s（68.7% cuBLAS）：8×8 寄存器累加阵列如何将访存/计算比压至极致</p>
+        <div class="chapter-meta">
+          <span>原著：<a href="https://github.com/siboehm/SGEMM_CUDA" target="_blank" rel="noopener">siboehm/SGEMM_CUDA ↗</a></span>
+          <span>·</span>
+          <a href="../guide/k5-2d-blocktiling/">切换至交互精学版 →</a>
+        </div>
+      </header>
+      <article class="prose"><p>在 Kernel 4 中，我们通过一维分块（1D Blocktiling）让每个线程沿行方向计算 $TM = 8$ 个输出元素，性能一举跃升至 <code>8,474.7 GFLOP/s</code>（cuBLAS 的 <code>36.5%</code>）。然而，每个线程在计算这 8 个结果时仍需对共享内存进行大量重复读取。Kernel 5 将分块思路进一步拓展到二维（2D Blocktiling），令每个线程同时负责计算 $C$ 矩阵中一个 $8 \times 8$ 的结果子块（共 64 个输出元素），并将 <code>As</code> 与 <code>Bs</code> 切片缓存进线程私有寄存器后执行外积累加——最终在 RTX A6000（$4096^3$ FP32）上取得 <strong><code>15,971.7 GFLOP/s</code>（cuBLAS 的 <code>68.7%</code>）</strong>，性能再次实现近 2 倍飞跃。</p>
+<h2 id="kernel-5通过二维分块2d-blocktiling提升算术强度">Kernel 5：通过二维分块（2D Blocktiling）提升算术强度</h2>
+<p>Kernel 5 的核心思路是让<strong>每个线程计算输出矩阵 $C$ 中一个 $8 \times 8$ 网格（共 64 个元素）</strong>。在内核的第一阶段，Block 内的所有线程依然需要协同工作，将当前分块的数据从全局内存（GMEM）搬运至共享内存（SMEM）缓存。由于此时单个 Block 覆盖的 $C$ 矩阵分块扩大到了 $128 \times 128$，而 Block 内仅启动了 $(128 \times 128)/(8 \times 8) = 256$ 个线程，因此我们需要让<strong>每个线程负责加载多个元素</strong>。</p>
+<p>下面这段代码展示了协作搬运逻辑，紧随其后的是全局内存加载过程的示意图：</p>
+<figure class="book-figure"><img src="../assets/images/kernel_5_GMEM_loading.png" alt="Kernel 5 全局内存（GMEM）协作加载至共享内存（SMEM）示意图" loading="lazy" /><figcaption>Kernel 5 全局内存（GMEM）协作加载至共享内存（SMEM）示意图</figcaption></figure>
+<pre><code class="hljs language-cpp"><span class="hljs-keyword">for</span> (uint loadOffset = <span class="hljs-number">0</span>; loadOffset &lt; BM; loadOffset += strideA) {
+  As[(innerRowA + loadOffset) * BK + innerColA] =
+      A[(innerRowA + loadOffset) * K + innerColA];
+}
+<span class="hljs-keyword">for</span> (uint loadOffset = <span class="hljs-number">0</span>; loadOffset &lt; BK; loadOffset += strideB) {
+  Bs[(innerRowB + loadOffset) * BN + innerColB] =
+      B[(innerRowB + loadOffset) * N + innerColB];
+}
+__syncthreads();
+</code></pre>
+<p>当共享内存缓存填充完毕后，每个线程读取其对应的 <code>As</code> 与 <code>Bs</code> 元素相乘，并将结果累加到线程私有的局部寄存器中。下图展示了（与之前相同的）沿输入矩阵 $K$ 维推进的外层循环，以及用于点积归约与 $TN$、$TM$ 维度的三层内循环：</p>
+<figure class="book-figure"><img src="../assets/images/kernel_5_2D_blocktiling.png" alt="Kernel 5 二维分块（2D Blocktiling）外层分块循环与内层三维计算循环示意图" loading="lazy" /><figcaption>Kernel 5 二维分块（2D Blocktiling）外层分块循环与内层三维计算循环示意图</figcaption></figure>
+<p>内核中最核心的计算循环如下所示<button type="button" class="fn-ref" id="fnref-1" data-fn="1">[1]</button><span class="fn-inline" id="fn-inline-1" hidden><strong>[注 1]</strong> 原文此处附有 <a href="https://godbolt.org" target="_blank" rel="noopener">Godbolt</a> 汇编对比链接，用于观察 NVCC 对内层三层循环的寄存器分配与展开行为。</span>：</p>
+<pre><code class="hljs language-cpp"><span class="hljs-comment">// 在寄存器文件中分配线程局部的结果累加缓存</span>
+<span class="hljs-type">float</span> threadResults[TM * TN] = {<span class="hljs-number">0.0</span>};
+<span class="hljs-comment">// 用于缓存 As 与 Bs 切片的寄存器数组</span>
+<span class="hljs-type">float</span> regM[TM] = {<span class="hljs-number">0.0</span>};
+<span class="hljs-type">float</span> regN[TN] = {<span class="hljs-number">0.0</span>};
+
+<span class="hljs-comment">// 最外层循环：沿 K 维度遍历所有 Block Tile</span>
+<span class="hljs-keyword">for</span> (uint bkIdx = <span class="hljs-number">0</span>; bkIdx &lt; K; bkIdx += BK) {
+  <span class="hljs-comment">// 填充共享内存缓存 As 与 Bs</span>
+  <span class="hljs-keyword">for</span> (uint loadOffset = <span class="hljs-number">0</span>; loadOffset &lt; BM; loadOffset += strideA) {
+    As[(innerRowA + loadOffset) * BK + innerColA] =
+        A[(innerRowA + loadOffset) * K + innerColA];
+  }
+  <span class="hljs-keyword">for</span> (uint loadOffset = <span class="hljs-number">0</span>; loadOffset &lt; BK; loadOffset += strideB) {
+    Bs[(innerRowB + loadOffset) * BN + innerColB] =
+        B[(innerRowB + loadOffset) * N + innerColB];
+  }
+  __syncthreads();
+
+  <span class="hljs-comment">// 将指针推进至下一个 Block Tile</span>
+  A += BK;     <span class="hljs-comment">// 向右移动 BK 列</span>
+  B += BK * N; <span class="hljs-comment">// 向下移动 BK 行</span>
+
+  <span class="hljs-comment">// 计算每个线程负责的 TM * TN 个结果</span>
+  <span class="hljs-keyword">for</span> (uint dotIdx = <span class="hljs-number">0</span>; dotIdx &lt; BK; ++dotIdx) {
+    <span class="hljs-comment">// 将当前 dotIdx 对应的 As 与 Bs 元素加载到寄存器中</span>
+    <span class="hljs-keyword">for</span> (uint i = <span class="hljs-number">0</span>; i &lt; TM; ++i) {
+      regM[i] = As[(threadRow * TM + i) * BK + dotIdx];
+    }
+    <span class="hljs-keyword">for</span> (uint i = <span class="hljs-number">0</span>; i &lt; TN; ++i) {
+      regN[i] = Bs[dotIdx * BN + threadCol * TN + i];
+    }
+    <span class="hljs-comment">// 在寄存器缓存上执行外积，并累加至 threadResults</span>
+    <span class="hljs-keyword">for</span> (uint resIdxM = <span class="hljs-number">0</span>; resIdxM &lt; TM; ++resIdxM) {
+      <span class="hljs-keyword">for</span> (uint resIdxN = <span class="hljs-number">0</span>; resIdxN &lt; TN; ++resIdxN) {
+        threadResults[resIdxM * TN + resIdxN] +=
+            regM[resIdxM] * regN[resIdxN];
+      }
+    }
+  }
+  __syncthreads();
+}
+</code></pre>
+<p>在内层计算部分，我们通过将 <code>dotIdx</code> 设为三层内循环中的最外层，并显式地把内侧两层循环所需的操作数加载到寄存器数组 <code>regM</code> 与 <code>regN</code> 中，显著减少了共享内存（SMEM）的访问次数。</p>
+<p>下图按时间步展示了 <code>dotIdx</code> 循环的推进过程，直观呈现了每一步有哪些共享内存元素被加载进线程局部寄存器中<button type="button" class="fn-ref" id="fnref-2" data-fn="2">[2]</button><span class="fn-inline" id="fn-inline-2" hidden><strong>[注 2]</strong> 为便于绘图展示，原图适当缩小了分块维度；在实际运行的 Kernel 5 中，模板参数取值为 <code>BM = BN = 128</code>、<code>BK = TM = TN = 8</code>。</span>：</p>
+<figure class="book-figure"><img src="../assets/images/kernel_5_reg_blocking.png" alt="Kernel 5 寄存器分块（Register Blocking）：沿 dotIdx 时间轴的 SMEM 到寄存器外积加载轨迹（示意图中缩小了维度，实际内核中 BK=TM=TN=8）" loading="lazy" /><figcaption>Kernel 5 寄存器分块（Register Blocking）：沿 dotIdx 时间轴的 SMEM 到寄存器外积加载轨迹（示意图中缩小了维度，实际内核中 BK=TM=TN=8）</figcaption></figure>
+<h3 id="性能表现与访存量核算">性能表现与访存量核算</h3>
+<p>最终实测性能达到了约 <strong><code>16 TFLOP/s</code></strong>（在 $4096 \times 4096$ 基准测试中精确为 <strong><code>15,971.7 GFLOP/s</code></strong>，达到 cuBLAS 的 <strong><code>68.7%</code></strong>），相比 Kernel 4 再次实现了近 2 倍的加速。</p>
+<p>让我们重复一遍单线程的访存次数核算。现在每个线程同时计算 $TM \times TN = 8 \times 8 = 64$ 个输出元素（默认配置下 $BM = BN = 128, BK = 8$，单 Block 共享内存为 <code>As</code> 1024 个 <code>float</code> + <code>Bs</code> 1024 个 <code>float</code>，线程数 <code>numThreads</code> = 256）：</p>
+<ul>
+<li><strong>GMEM 加载次数（每线程）</strong>：$\dfrac{K}{8}$（外层 <code>bkIdx</code> 循环次数）$\times\ 2$（<code>A + B</code>）$\times\ \dfrac{1024}{256}$（<code>sizeSMEM / numThreads</code>，即每线程每次加载 4 个元素）$= K$ 次加载。</li>
+<li><strong>SMEM 加载次数（每线程）</strong>：$\dfrac{K}{8}$（外层循环次数）$\times\ 8$（<code>dotIdx</code> 步数）$\times\ 2$（<code>A + B</code>）$\times\ 8$（每步加载 <code>regM[8]</code> 与 <code>regN[8]</code>）$= 16K$ 次加载。</li>
+<li><strong>均摊到每个输出元素的访存次数</strong>：
+<ul>
+<li>全局内存（GMEM）：$\dfrac{K}{64}$ 次加载（较 Kernel 4 的 $\dfrac{K}{32}$ 减半，较 Kernel 3 的 $\dfrac{K}{16}$ 降至 $1/4$）；</li>
+<li>共享内存（SMEM）：$\dfrac{K}{4}$ 次加载（较 Kernel 4 的 $\dfrac{9}{8}K$ 骤降 $4.5\times$，较 Kernel 3 的 $2K$ 骤降 $8\times$）。</li>
+</ul>
+</li>
+</ul>
+<p>内核的性能已经逐渐达到令人满意的水平，但通过 Profiler 观察可以发现，由<strong>内存流水线拥塞（memory pipeline congestion）引起的 Warp Stall 依然过于频繁</strong>。在下一章的 Kernel 6 中，我们将采取两项针对性优化措施来打破这一瓶颈：其一是对 <code>As</code> 在存入共享内存时执行<strong>转置（Transpose）</strong>，以解锁共享内存加载的自动向量化；其二是向编译器承诺全局内存访问的对齐属性，以生成 128-bit 宽度的向量化访存指令。</p>
+<hr>
+<h2 id="完整上游源码srckernels5kernel2dblocktilingcuh">完整上游源码：<code>src/kernels/5_kernel_2D_blocktiling.cuh</code></h2>
+<p>以下为上游仓库 <code>siboehm/SGEMM_CUDA</code> 中 Kernel 5 的完整内核定义：</p>
+<pre><code class="hljs language-cpp"><span class="hljs-meta">#<span class="hljs-keyword">pragma</span> once</span>
+
+<span class="hljs-meta">#<span class="hljs-keyword">include</span> <span class="hljs-string">&lt;algorithm&gt;</span></span>
+<span class="hljs-meta">#<span class="hljs-keyword">include</span> <span class="hljs-string">&lt;cassert&gt;</span></span>
+<span class="hljs-meta">#<span class="hljs-keyword">include</span> <span class="hljs-string">&lt;cstdio&gt;</span></span>
+<span class="hljs-meta">#<span class="hljs-keyword">include</span> <span class="hljs-string">&lt;cstdlib&gt;</span></span>
+<span class="hljs-meta">#<span class="hljs-keyword">include</span> <span class="hljs-string">&lt;cublas_v2.h&gt;</span></span>
+<span class="hljs-meta">#<span class="hljs-keyword">include</span> <span class="hljs-string">&lt;cuda_runtime.h&gt;</span></span>
+
+<span class="hljs-meta">#<span class="hljs-keyword">define</span> CEIL_DIV(M, N) (((M) + (N)-1) / (N))</span>
+
+<span class="hljs-keyword">template</span> &lt;<span class="hljs-type">const</span> <span class="hljs-type">int</span> BM, <span class="hljs-type">const</span> <span class="hljs-type">int</span> BN, <span class="hljs-type">const</span> <span class="hljs-type">int</span> BK, <span class="hljs-type">const</span> <span class="hljs-type">int</span> TM, <span class="hljs-type">const</span> <span class="hljs-type">int</span> TN&gt;
+__global__ <span class="hljs-type">void</span> __launch_bounds__((BM * BN) / (TM * TN), <span class="hljs-number">1</span>)
+    <span class="hljs-built_in">sgemm2DBlocktiling</span>(<span class="hljs-type">int</span> M, <span class="hljs-type">int</span> N, <span class="hljs-type">int</span> K, <span class="hljs-type">float</span> alpha, <span class="hljs-type">const</span> <span class="hljs-type">float</span> *A,
+                       <span class="hljs-type">const</span> <span class="hljs-type">float</span> *B, <span class="hljs-type">float</span> beta, <span class="hljs-type">float</span> *C) {
+  <span class="hljs-type">const</span> uint cRow = blockIdx.y;
+  <span class="hljs-type">const</span> uint cCol = blockIdx.x;
+
+  <span class="hljs-type">const</span> uint totalResultsBlocktile = BM * BN;
+  <span class="hljs-comment">// 每个线程负责计算 Block Tile 中的 TM*TN 个结果元素</span>
+  <span class="hljs-type">const</span> uint numThreadsBlocktile = totalResultsBlocktile / (TM * TN);
+
+  <span class="hljs-comment">// ResultsPerBlock / ResultsPerThread == ThreadsPerBlock</span>
+  <span class="hljs-built_in">assert</span>(numThreadsBlocktile == blockDim.x);
+
+  <span class="hljs-comment">// BN/TN 表示沿矩阵列方向（N 维）横向排布的线程数</span>
+  <span class="hljs-type">const</span> <span class="hljs-type">int</span> threadCol = threadIdx.x % (BN / TN);
+  <span class="hljs-type">const</span> <span class="hljs-type">int</span> threadRow = threadIdx.x / (BN / TN);
+
+  <span class="hljs-comment">// 在共享内存中为当前 Block Tile 分配缓存空间</span>
+  __shared__ <span class="hljs-type">float</span> As[BM * BK];
+  __shared__ <span class="hljs-type">float</span> Bs[BK * BN];
+
+  <span class="hljs-comment">// 将指针移动至当前 Block 对应的 A 行起点、B 列起点与 C 子块起点</span>
+  A += cRow * BM * K;
+  B += cCol * BN;
+  C += cRow * BM * N + cCol * BN;
+
+  <span class="hljs-comment">// 计算当前线程负责加载到 SMEM 的行列索引</span>
+  <span class="hljs-type">const</span> uint innerRowA = threadIdx.x / BK;
+  <span class="hljs-type">const</span> uint innerColA = threadIdx.x % BK;
+  <span class="hljs-comment">// 计算单个 Block 在一步加载中能够覆盖的 As 行数</span>
+  <span class="hljs-type">const</span> uint strideA = numThreadsBlocktile / BK;
+  <span class="hljs-type">const</span> uint innerRowB = threadIdx.x / BN;
+  <span class="hljs-type">const</span> uint innerColB = threadIdx.x % BN;
+  <span class="hljs-comment">// 对于 As 和 Bs，我们都希望单次加载跨越完整的列宽以获得更好的 GMEM 合并访存</span>
+  <span class="hljs-comment">// （而不是跨越完整行宽再沿列方向迭代）</span>
+  <span class="hljs-type">const</span> uint strideB = numThreadsBlocktile / BN;
+
+  <span class="hljs-comment">// 在寄存器文件中分配线程局部的结果累加数组</span>
+  <span class="hljs-type">float</span> threadResults[TM * TN] = {<span class="hljs-number">0.0</span>};
+  <span class="hljs-comment">// 用于缓存 As 与 Bs 切片的寄存器数组</span>
+  <span class="hljs-type">float</span> regM[TM] = {<span class="hljs-number">0.0</span>};
+  <span class="hljs-type">float</span> regN[TN] = {<span class="hljs-number">0.0</span>};
+
+  <span class="hljs-comment">// 最外层循环：沿 K 维度遍历所有 Block Tile</span>
+  <span class="hljs-keyword">for</span> (uint bkIdx = <span class="hljs-number">0</span>; bkIdx &lt; K; bkIdx += BK) {
+    <span class="hljs-comment">// 填充共享内存缓存 As 与 Bs</span>
+    <span class="hljs-keyword">for</span> (uint loadOffset = <span class="hljs-number">0</span>; loadOffset &lt; BM; loadOffset += strideA) {
+      As[(innerRowA + loadOffset) * BK + innerColA] =
+          A[(innerRowA + loadOffset) * K + innerColA];
+    }
+    <span class="hljs-keyword">for</span> (uint loadOffset = <span class="hljs-number">0</span>; loadOffset &lt; BK; loadOffset += strideB) {
+      Bs[(innerRowB + loadOffset) * BN + innerColB] =
+          B[(innerRowB + loadOffset) * N + innerColB];
+    }
+    __syncthreads();
+
+    <span class="hljs-comment">// 推进 Block Tile 指针</span>
+    A += BK;     <span class="hljs-comment">// 向右移动 BK 列</span>
+    B += BK * N; <span class="hljs-comment">// 向下移动 BK 行</span>
+
+    <span class="hljs-comment">// 计算当前线程负责的 TM * TN 个输出元素</span>
+    <span class="hljs-keyword">for</span> (uint dotIdx = <span class="hljs-number">0</span>; dotIdx &lt; BK; ++dotIdx) {
+      <span class="hljs-comment">// 将所需的 SMEM 数据显式缓存至寄存器</span>
+      <span class="hljs-keyword">for</span> (uint i = <span class="hljs-number">0</span>; i &lt; TM; ++i) {
+        regM[i] = As[(threadRow * TM + i) * BK + dotIdx];
+      }
+      <span class="hljs-keyword">for</span> (uint i = <span class="hljs-number">0</span>; i &lt; TN; ++i) {
+        regN[i] = Bs[dotIdx * BN + threadCol * TN + i];
+      }
+      <span class="hljs-keyword">for</span> (uint resIdxM = <span class="hljs-number">0</span>; resIdxM &lt; TM; ++resIdxM) {
+        <span class="hljs-keyword">for</span> (uint resIdxN = <span class="hljs-number">0</span>; resIdxN &lt; TN; ++resIdxN) {
+          threadResults[resIdxM * TN + resIdxN] +=
+              regM[resIdxM] * regN[resIdxN];
+        }
+      }
+    }
+    __syncthreads();
+  }
+
+  <span class="hljs-comment">// 将累加结果按 alpha * AB + beta * C 写回全局内存</span>
+  <span class="hljs-keyword">for</span> (uint resIdxM = <span class="hljs-number">0</span>; resIdxM &lt; TM; ++resIdxM) {
+    <span class="hljs-keyword">for</span> (uint resIdxN = <span class="hljs-number">0</span>; resIdxN &lt; TN; ++resIdxN) {
+      C[(threadRow * TM + resIdxM) * N + threadCol * TN + resIdxN] =
+          alpha * threadResults[resIdxM * TN + resIdxN] +
+          beta * C[(threadRow * TM + resIdxM) * N + threadCol * TN + resIdxN];
+    }
+  }
+}
+</code></pre>
+<h3 id="上游启动配置节选自-srcrunnercu">上游启动配置（节选自 <code>src/runner.cu</code>）</h3>
+<p>在基准测试程序 <code>src/runner.cu</code> 中，Kernel 5 的模板参数与 Grid/Block 维度配置如下：</p>
+<pre><code class="hljs language-cpp"><span class="hljs-function"><span class="hljs-type">void</span> <span class="hljs-title">runSgemm2DBlocktiling</span><span class="hljs-params">(<span class="hljs-type">int</span> M, <span class="hljs-type">int</span> N, <span class="hljs-type">int</span> K, <span class="hljs-type">float</span> alpha, <span class="hljs-type">float</span> *A, <span class="hljs-type">float</span> *B,
+                           <span class="hljs-type">float</span> beta, <span class="hljs-type">float</span> *C)</span> </span>{
+  <span class="hljs-type">const</span> uint BK = <span class="hljs-number">8</span>;
+  <span class="hljs-type">const</span> uint TM = <span class="hljs-number">8</span>;
+  <span class="hljs-type">const</span> uint TN = <span class="hljs-number">8</span>;
+  <span class="hljs-keyword">if</span> (M &gt;= <span class="hljs-number">128</span> <span class="hljs-keyword">and</span> N &gt;= <span class="hljs-number">128</span>) {
+    <span class="hljs-type">const</span> uint BM = <span class="hljs-number">128</span>;
+    <span class="hljs-type">const</span> uint BN = <span class="hljs-number">128</span>;
+    <span class="hljs-function">dim3 <span class="hljs-title">gridDim</span><span class="hljs-params">(CEIL_DIV(N, BN), CEIL_DIV(M, BM))</span></span>;
+    <span class="hljs-function">dim3 <span class="hljs-title">blockDim</span><span class="hljs-params">((BM * BN) / (TM * TN))</span></span>; <span class="hljs-comment">// 256 线程/Block</span>
+    sgemm2DBlocktiling&lt;BM, BN, BK, TM, TN&gt;
+        &lt;&lt;&lt;gridDim, blockDim&gt;&gt;&gt;(M, N, K, alpha, A, B, beta, C);
+  } <span class="hljs-keyword">else</span> {
+    <span class="hljs-comment">// 由于内核未做通用越界检查，小矩阵时退回到 64x64 的权宜分块</span>
+    <span class="hljs-type">const</span> uint BM = <span class="hljs-number">64</span>;
+    <span class="hljs-type">const</span> uint BN = <span class="hljs-number">64</span>;
+    <span class="hljs-function">dim3 <span class="hljs-title">gridDim</span><span class="hljs-params">(CEIL_DIV(N, BN), CEIL_DIV(M, BM))</span></span>;
+    <span class="hljs-function">dim3 <span class="hljs-title">blockDim</span><span class="hljs-params">((BM * BN) / (TM * TN))</span></span>; <span class="hljs-comment">// 64 线程/Block</span>
+    sgemm2DBlocktiling&lt;BM, BN, BK, TM, TN&gt;
+        &lt;&lt;&lt;gridDim, blockDim&gt;&gt;&gt;(M, N, K, alpha, A, B, beta, C);
+  }
+}
+</code></pre>
+<hr>
+<h2 id="源码逐段精析">源码逐段精析</h2>
+<ol>
+<li><strong><code>__launch_bounds__((BM * BN) / (TM * TN), 1)</code>（第 13 行）</strong>：
+Kernel 5 单线程需要维护 <code>threadResults[64]</code>、<code>regM[8]</code>、<code>regN[8]</code> 共 80 个数据寄存器，加上指针、循环变量与中间地址计算，总寄存器需求超过 96 个。通过将 <code>maxThreadsPerBlock</code> 指定为 <code>256</code>、<code>minBlocksPerMultiprocessor</code> 指定为 <code>1</code>，我们显式告知 NVCC：允许单个 SM 上只驻留少量 Block，从而给每个线程开放充足的寄存器预算（避免编译器为了强行凑高 Occupancy 而将 <code>threadResults</code> 溢出到本地内存 Local Memory）。</li>
+<li><strong>线程二维输出坐标映射（第 27–28 行）</strong>：
+默认 $BM = BN = 128, TM = TN = 8$ 时，Block 内的 256 个线程构成一个 $16 \times 16$ 的逻辑网格：<code>threadCol = threadIdx.x % 16</code>、<code>threadRow = threadIdx.x / 16</code>。同一线程负责计算输出块中行范围为 <code>[threadRow * 8, threadRow * 8 + 7]</code>、列范围为 <code>[threadCol * 8, threadCol * 8 + 7]</code> 的 64 个元素。</li>
+<li><strong>跨行步长协作加载（第 40–50 行、第 60–68 行）</strong>：
+<ul>
+<li>加载 <code>As</code>（$128 \times 8 = 1024$ 个 <code>float</code>）：256 个线程排成 $32 \times 8$ 的形状（<code>strideA = 256 / 8 = 32</code>），每次迭代覆盖 32 行、完整 8 列，循环 4 次（<code>loadOffset = 0, 32, 64, 96</code>）填满 128 行。</li>
+<li>加载 <code>Bs</code>（$8 \times 128 = 1024$ 个 <code>float</code>）：256 个线程排成 $2 \times 128$ 的形状（<code>strideB = 256 / 128 = 2</code>），每次迭代覆盖 2 行、完整 128 列，循环 4 次（<code>loadOffset = 0, 2, 4, 6</code>）填满 8 行。</li>
+<li>这种“优先铺满列宽、再沿行跨步迭代”的排布确保相邻 <code>threadIdx.x</code> 始终访问行主序矩阵中地址连续的列元素，以最大化全局内存合并传输效率。</li>
+</ul>
+</li>
+<li><strong>双 <code>__syncthreads()</code> 同步屏障（第 68 行与第 90 行）</strong>：
+<ul>
+<li>第一个 <code>__syncthreads()</code> 消除 <strong>写后读（RAW）冒险</strong>：确保所有线程完成当前 <code>bkIdx</code> 切片的 <code>As</code>/<code>Bs</code> 填充后，才开始内层乘加。</li>
+<li>第二个 <code>__syncthreads()</code> 消除 <strong>读后写（WAR）冒险</strong>：确保所有线程都已用完本轮 <code>As</code>/<code>Bs</code> 数据后，下一轮外层循环才覆写共享内存。</li>
+</ul>
+</li>
+<li><strong>寄存器外积与结果写回（第 75–89 行、第 94–100 行）</strong>：
+内层循环针对每个 <code>dotIdx</code> 加载一个长度为 8 的列向量 <code>regM</code> 与一个长度为 8 的行向量 <code>regN</code>，通过 $8 \times 8$ 双重循环计算它们的秩-1 外积并累加到 <code>threadResults[64]</code>。全部 $K$ 维归约完成后，再统一将 64 个寄存器累加值按 $\alpha \cdot \text{acc} + \beta \cdot C$ 写回全局内存。注意此处写回步长在相邻线程间跨度为 <code>TN = 8</code> 个 <code>float</code>（非连续 1-float 步长），不过写回仅在核函数末尾执行一次，占比极低。</li>
+</ol>
+</article>
+      <section class="endnotes-section" id="footnotes"><h2>本节注释</h2><ol><li id="fn-1">原文此处附有 <a href="https://godbolt.org" target="_blank" rel="noopener">Godbolt</a> 汇编对比链接，用于观察 NVCC 对内层三层循环的寄存器分配与展开行为。 <a class="fn-back" href="#fnref-1">↩ 返回正文</a></li><li id="fn-2">为便于绘图展示，原图适当缩小了分块维度；在实际运行的 Kernel 5 中，模板参数取值为 <code>BM = BN = 128</code>、<code>BK = TM = TN = 8</code>。 <a class="fn-back" href="#fnref-2">↩ 返回正文</a></li></ol></section>
+      <nav class="chapter-pager" aria-label="章节导航">
+        <a class="pager-card prev" href="../k4-1d-blocktiling/"><span class="pager-dir">← 上一章 (Part 4)</span><span class="pager-title">K4：1D Blocktiling</span></a>
+        <a class="pager-card next" href="../k6-vectorize/"><span class="pager-dir">下一章 (Part 6) →</span><span class="pager-title">K6：float4 向量化与转置</span></a>
+      </nav>
+    </main>
+    <aside class="toc-sidebar" aria-label="本页目录"><div class="toc-title">本页目录</div><ul class="toc-list"><li class="toc-h2"><a href="#kernel-5通过二维分块2d-blocktiling提升算术强度">Kernel 5：通过二维分块（2D Blocktiling）提升算术强度</a></li><li class="toc-h3"><a href="#性能表现与访存量核算">性能表现与访存量核算</a></li><li class="toc-h2"><a href="#完整上游源码srckernels5kernel2dblocktilingcuh">完整上游源码：src/kernels/5_kernel_2D_blocktiling.cuh</a></li><li class="toc-h3"><a href="#上游启动配置节选自-srcrunnercu">上游启动配置（节选自 src/runner.cu）</a></li><li class="toc-h2"><a href="#源码逐段精析">源码逐段精析</a></li></ul></aside>
+  </div>
+  <div class="lightbox" id="imgLightbox" hidden><img id="lightboxImg" src="" alt="" /></div>
+  <script src="../assets/app.js"></script>
+  
+</body>
+</html>

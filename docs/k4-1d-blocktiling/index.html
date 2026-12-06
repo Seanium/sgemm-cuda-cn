@@ -1,0 +1,321 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Kernel 4：1D Blocktiling、编译器优化与算术强度跃升 · 完整译文版 · SGEMM_CUDA</title>
+  <meta name="description" content="8,474 GFLOP/s（36.5% cuBLAS）：单线程多输出寄存器复用、MIO Stall 缓解与循环展开" />
+  <link rel="stylesheet" href="../assets/styles.css" />
+  <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/highlight.js@11.10.0/styles/github-dark.min.css" />
+  <script>
+    window.MathJax = {
+      tex: { inlineMath: [['$', '$'], ['\\(', '\\)']], displayMath: [['$$', '$$'], ['\\[', '\\]']], processEscapes: true, tags: 'ams' },
+      options: { skipHtmlTags: ['script', 'noscript', 'style', 'textarea', 'pre', 'code'] }
+    };
+  </script>
+  <script id="MathJax-script" async src="https://cdn.jsdelivr.net/npm/mathjax@3/es5/tex-mml-chtml.js"></script>
+</head>
+<body>
+  <div class="progress-bar" id="readProgress"></div>
+  <header class="site-header">
+    <div class="header-left">
+      <button type="button" class="menu-btn" id="menuToggle" aria-label="打开章节目录">☰</button>
+      <a class="brand" href="../index.html">SGEMM_CUDA<span>完整译文版</span></a>
+    </div>
+    <div class="header-right">
+      <nav class="version-switch" aria-label="切换阅读版本">
+        <a href="../guide/k4-1d-blocktiling/" class="">交互精学版</a>
+        <a href="./" class="active">完整译文版</a>
+      </nav>
+      <a class="icon-btn" href="https://siboehm.com/articles/22/CUDA-MMM" target="_blank" rel="noopener">原著 Worklog ↗</a>
+      <a class="icon-btn" href="https://github.com/Seanium/sgemm-cuda-cn" target="_blank" rel="noopener" aria-label="GitHub 仓库" title="查看 GitHub 仓库">
+        <svg viewBox="0 0 16 16" width="16" height="16" fill="currentColor" aria-hidden="true"><path d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27.68 0 1.36.09 2 .27 1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.013 8.013 0 0016 8c0-4.42-3.58-8-8-8z"/></svg>
+      </a>
+      <button type="button" class="icon-btn" id="themeToggle">☾ 深色</button>
+    </div>
+  </header>
+  <div class="sidebar-backdrop" id="sidebarBackdrop" hidden></div>
+  <div class="page-shell">
+    <aside class="sidebar" id="sidebarNav" aria-label="全书章节导航"><div class="sidebar-group-title">基线与内存优化</div>
+<a class="nav-link" href="../index.html"><span class="nav-part">P0</span><span>总览与基准测试全景</span></a>
+<a class="nav-link" href="../k1-naive/"><span class="nav-part">P1</span><span>K1：朴素实现与理论下界</span></a>
+<a class="nav-link" href="../k2-coalescing/"><span class="nav-part">P2</span><span>K2：Global Memory 合并</span></a>
+<a class="nav-link" href="../k3-smem-blocking/"><span class="nav-part">P3</span><span>K3：共享内存分块缓存</span></a>
+<div class="sidebar-group-title">分块与向量化</div>
+<a class="nav-link active" href="../k4-1d-blocktiling/"><span class="nav-part">P4</span><span>K4：1D Blocktiling</span></a>
+<a class="nav-link" href="../k5-2d-blocktiling/"><span class="nav-part">P5</span><span>K5：2D Blocktiling</span></a>
+<a class="nav-link" href="../k6-vectorize/"><span class="nav-part">P6</span><span>K6：float4 向量化与转置</span></a>
+<div class="sidebar-group-title">进阶调优与前沿</div>
+<a class="nav-link" href="../k7-k8-bank-conflicts/"><span class="nav-part">P7</span><span>K7–K8：Bank Conflict 实测</span></a>
+<a class="nav-link" href="../k9-autotuning/"><span class="nav-part">P8</span><span>K9：模板化自动调优</span></a>
+<a class="nav-link" href="../k10-warptiling/"><span class="nav-part">P9</span><span>K10：Warptiling 三级分块</span></a>
+<a class="nav-link" href="../k11-k12-double-buffering/"><span class="nav-part">P10</span><span>K11–K12：双缓冲与前沿延伸</span></a></aside>
+    <main class="article-wrap">
+      <header class="chapter-header">
+        <div class="chapter-kicker">Part 4 · 完整译文版</div>
+        <h1 class="chapter-title">Kernel 4：1D Blocktiling、编译器优化与算术强度跃升</h1>
+        <p class="chapter-subtitle">8,474 GFLOP/s（36.5% cuBLAS）：单线程多输出寄存器复用、MIO Stall 缓解与循环展开</p>
+        <div class="chapter-meta">
+          <span>原著：<a href="https://github.com/siboehm/SGEMM_CUDA" target="_blank" rel="noopener">siboehm/SGEMM_CUDA ↗</a></span>
+          <span>·</span>
+          <a href="../guide/k4-1d-blocktiling/">切换至交互精学版 →</a>
+        </div>
+      </header>
+      <article class="prose"><p>在 Kernel 3 通过共享内存（SMEM）缓存分块缓解了全局内存（GMEM）瓶颈之后，性能分析显示 Warp 的主要停顿转移到了共享内存访存吞吐（MIO 队列拥塞）。Kernel 4 引入<strong>一维块内分块（1D Blocktiling）</strong>，让每个线程在寄存器中累加并计算结果矩阵 $C$ 的一整列共 $T_M = 8$ 个元素，从而大幅降低每次浮点乘加（FMA）对应的 SMEM 与 GMEM 访存比例，在 RTX A6000（$4096 \times 4096$ FP32）上将算力从 Kernel 3 的 <code>2,980.3 GFLOP/s</code> 跃升至 <code>8,474.7 GFLOP/s</code>（达到 cuBLAS 的 <code>36.5%</code>）。</p>
+<h2 id="kernel-4使用-1d-blocktiling-让单线程计算多个结果">Kernel 4：使用 1D Blocktiling 让单线程计算多个结果</h2>
+<p>下一个内核的整体思路与上一个内核（Kernel 3）相同，但在内部新增了一层循环，使每个线程负责计算输出矩阵 $C$ 中的多个元素。此时我们在共享内存（SMEM）中分配的缓存大小为 <code>BM*BK + BN*BK = 64*8 + 64*8 = 1024</code> 个 <code>float</code>，即每个线程块（Block）总计占用 <code>4 KB</code> 共享内存。</p>
+<p>下图展示了该内核的分块与索引映射机制。我在内层循环部分用<strong>橙色</strong>和<strong>红色</strong>分别高亮了两个相邻线程，以及它们在计算过程中访问的共享内存与结果矩阵区域。</p>
+<figure class="book-figure"><img src="../assets/images/kernel_4_1D_blocktiling.png" alt="Kernel 4 的 1D Blocktiling 外层分块滑窗与内层单线程多输出计算示意图：橙色与红色分别高亮两个相邻线程在内层循环中共享 As 行并读取 Bs 相邻列、各自输出 C 中长度为 TM 的一列结果" loading="lazy" /><figcaption>Kernel 4 的 1D Blocktiling 外层分块滑窗与内层单线程多输出计算示意图：橙色与红色分别高亮两个相邻线程在内层循环中共享 As 行并读取 Bs 相邻列、各自输出 C 中长度为 TM 的一列结果</figcaption></figure>
+<p>这个内核所有关键的改动都集中在<strong>内层计算循环</strong>中，从全局内存（GMEM）搬运数据到共享内存（SMEM）的逻辑基本保持不变。我们来看核心代码：<button type="button" class="fn-ref" id="fnref-1" data-fn="1">[1]</button><span class="fn-inline" id="fn-inline-1" hidden><strong>[注 1]</strong> 原文此处提供了 <a href="https://godbolt.org/" target="_blank" rel="noopener">Godbolt Compiler Explorer 链接</a>，用于在线对比该内层循环编译出的 PTX 与 SASS 汇编指令。</span></p>
+<pre><code class="hljs language-cpp"><span class="hljs-comment">// 在寄存器文件（register file）中为当前线程分配局部结果缓存</span>
+<span class="hljs-type">float</span> threadResults[TM] = {<span class="hljs-number">0.0</span>};
+
+<span class="hljs-comment">// 沿 K 维度的外层 Block Tile 滑动循环</span>
+<span class="hljs-keyword">for</span> (uint bkIdx = <span class="hljs-number">0</span>; bkIdx &lt; K; bkIdx += BK) {
+  <span class="hljs-comment">// 填充 SMEM 缓存（与 Kernel 3 思路相同）</span>
+  As[innerRowA * BK + innerColA] = A[innerRowA * K + innerColA];
+  Bs[innerRowB * BN + innerColB] = B[innerRowB * N + innerColB];
+  __syncthreads();
+
+  <span class="hljs-comment">// 将 A 和 B 的块指针推进到下一个外层分块</span>
+  A += BK;
+  B += BK * N;
+
+  <span class="hljs-comment">// 计算当前线程负责的 TM 个结果</span>
+  <span class="hljs-keyword">for</span> (uint dotIdx = <span class="hljs-number">0</span>; dotIdx &lt; BK; ++dotIdx) {
+    <span class="hljs-comment">// 将点积维度 dotIdx 放在外层循环，便于把 Bs 中的单个元素</span>
+    <span class="hljs-comment">// 缓存到临时寄存器变量中，在 TM 次累加中复用</span>
+    <span class="hljs-type">float</span> Btmp = Bs[dotIdx * BN + threadCol];
+    <span class="hljs-keyword">for</span> (uint resIdx = <span class="hljs-number">0</span>; resIdx &lt; TM; ++resIdx) {
+      threadResults[resIdx] +=
+          As[(threadRow * TM + resIdx) * BK + dotIdx] * Btmp;
+    }
+  }
+  __syncthreads();
+}
+</code></pre>
+<p>该内核达到了约 <code>8600 GFLOPs</code> 的性能，比上一个内核快了 <code>2.2x</code>。<button type="button" class="fn-ref" id="fnref-2" data-fn="2">[2]</button><span class="fn-inline" id="fn-inline-2" hidden><strong>[注 2]</strong> 译注：在作者最终统一复测并汇总于仓库 README 与文章开头的基准测试表（RTX A6000，4096×4096×4096）中，Kernel 3 为 2,980.3 GFLOP/s（12.8% cuBLAS），Kernel 4 为 8,474.7 GFLOP/s（36.5% cuBLAS），实际相对加速比达到约 2.84 倍。</span></p>
+<p>我们来定量计算一下：在<strong>上一个内核（Kernel 3，每线程计算 1 个结果）</strong>中，每个线程执行了多少次内存访问：</p>
+<ul>
+<li><strong>GMEM 访存</strong>：外层循环迭代 $K / 32$ 次 $\times$ 每次 2 次加载（<code>A</code> 和 <code>B</code> 各 1 次）</li>
+<li><strong>SMEM 访存</strong>：外层循环迭代 $K / 32$ 次 $\times$ <code>BLOCKSIZE</code>（$= 32$）$\times$ 2 次加载</li>
+<li><strong>每个输出结果的平均访存次数</strong>：$K / 16$ 次 GMEM 访问，$2K$ 次 SMEM 访问</li>
+</ul>
+<p>而在<strong>新内核（Kernel 4，每线程计算 $T_M = 8$ 个结果）</strong>中：</p>
+<ul>
+<li><strong>GMEM 访存</strong>：外层循环迭代 $K / 8$ 次 $\times$ 每次 2 次加载</li>
+<li><strong>SMEM 访存</strong>：外层循环迭代 $K / 8$ 次 $\times$ <code>BK</code>（$= 8$）$\times$ $(1 + T_M)$（即每次 <code>dotIdx</code> 读取 1 次 <code>Bs</code> 与 8 次 <code>As</code>）</li>
+<li><strong>每个输出结果的平均访存次数</strong>：$K / 32$ 次 GMEM 访问，$\frac{9}{8}K$ 次 SMEM 访问</li>
+</ul>
+<p>正如预期，现在每条指令因内存压力而停顿的时钟周期数大幅下降：<button type="button" class="fn-ref" id="fnref-3" data-fn="3">[3]</button><span class="fn-inline" id="fn-inline-3" hidden><strong>[注 3]</strong> 注意：与上一个内核（Kernel 3）的 Profiler 停顿图相比，本图的横坐标量程已经大幅缩小（横轴最大值已降至 8.0 周期）。</span></p>
+<figure class="book-figure"><img src="../assets/images/Kernel_4_profiler_warp_stalls.png" alt="Kernel 4 的 Nsight Compute Warp Stall 停顿周期分布图：Stall MIO Throttle 降至约 7.2 周期，Stall Long Scoreboard 约 4.65 周期，横轴量程相较 Kernel 3 显著缩小" loading="lazy" /><figcaption>Kernel 4 的 Nsight Compute Warp Stall 停顿周期分布图：Stall MIO Throttle 降至约 7.2 周期，Stall Long Scoreboard 约 4.65 周期，横轴量程相较 Kernel 3 显著缩小</figcaption></figure>
+<h2 id="编译器优化旁注sidenote-on-compiler-optimizations">编译器优化旁注（Sidenote on Compiler Optimizations）</h2>
+<p>在上面的代码中，为了效率我们显式地把 <code>Bs</code> 的元素缓存进了 <code>Btmp</code>，并刻意重排了内层两重循环的顺序（将 <code>dotIdx</code> 放在外层、<code>resIdx</code> 放在内层）。如果不这样做，直接按直观的顺序来写，代码会长这样：</p>
+<pre><code class="hljs language-cpp"><span class="hljs-keyword">for</span> (uint resIdx = <span class="hljs-number">0</span>; resIdx &lt; TM; ++resIdx) {
+  <span class="hljs-keyword">for</span> (uint dotIdx = <span class="hljs-number">0</span>; dotIdx &lt; BK; ++dotIdx) {
+    threadResults[resIdx] +=
+      As[(threadRow * TM + resIdx) * BK + dotIdx] * Bs[dotIdx * BN + threadCol];
+  }
+}
+</code></pre>
+<p>有意思的是，这种写法对最终性能<strong>没有任何负面影响</strong>。这初看令人意外，因为从字面代码上看，两重内层循环现在会产生 <code>BK (=8) * TM (=8) * 2 = 128</code> 次 SMEM 读取，而不是优化写法的 <code>72</code> 次。查看编译生成的汇编代码（Godbolt）就能找到答案：</p>
+<pre><code class="hljs language-cpp"><span class="hljs-comment">// first inner-most loop</span>
+ld.shared.f32   %f45, [%r9];
+ld.shared.f32   %f46, [%r8];
+fma.rn.f32      %f47, %f46, %f45, %f212;
+ld.shared.f32   %f48, [%r9<span class="hljs-number">+256</span>];
+ld.shared.f32   %f49, [%r8<span class="hljs-number">+4</span>];
+fma.rn.f32      %f50, %f49, %f48, %f47;
+ld.shared.f32   %f51, [%r9<span class="hljs-number">+512</span>];
+ld.shared.f32   %f52, [%r8<span class="hljs-number">+8</span>];
+fma.rn.f32      %f53, %f52, %f51, %f50;
+ld.shared.f32   %f54, [%r9<span class="hljs-number">+768</span>];
+ld.shared.f32   %f55, [%r8<span class="hljs-number">+12</span>];
+fma.rn.f32      %f56, %f55, %f54, %f53;
+ld.shared.f32   %f57, [%r9<span class="hljs-number">+1024</span>];
+ld.shared.f32   %f58, [%r8<span class="hljs-number">+16</span>];
+fma.rn.f32      %f59, %f58, %f57, %f56;
+ld.shared.f32   %f60, [%r9<span class="hljs-number">+1280</span>];
+ld.shared.f32   %f61, [%r8<span class="hljs-number">+20</span>];
+fma.rn.f32      %f62, %f61, %f60, %f59;
+ld.shared.f32   %f63, [%r9<span class="hljs-number">+1536</span>];
+ld.shared.f32   %f64, [%r8<span class="hljs-number">+24</span>];
+fma.rn.f32      %f65, %f64, %f63, %f62;
+ld.shared.f32   %f66, [%r9<span class="hljs-number">+1792</span>];
+ld.shared.f32   %f67, [%r8<span class="hljs-number">+28</span>];
+fma.rn.f32      %f212, %f67, %f66, %f65;
+<span class="hljs-comment">// second inner-most loop</span>
+ld.shared.f32   %f68, [%r8<span class="hljs-number">+32</span>];
+fma.rn.f32      %f69, %f68, %f45, %f211;
+ld.shared.f32   %f70, [%r8<span class="hljs-number">+36</span>];
+fma.rn.f32      %f71, %f70, %f48, %f69;
+ld.shared.f32   %f72, [%r8<span class="hljs-number">+40</span>];
+fma.rn.f32      %f73, %f72, %f51, %f71;
+ld.shared.f32   %f74, [%r8<span class="hljs-number">+44</span>];
+fma.rn.f32      %f75, %f74, %f54, %f73;
+ld.shared.f32   %f76, [%r8<span class="hljs-number">+48</span>];
+fma.rn.f32      %f77, %f76, %f57, %f75;
+ld.shared.f32   %f78, [%r8<span class="hljs-number">+52</span>];
+fma.rn.f32      %f79, %f78, %f60, %f77;
+ld.shared.f32   %f80, [%r8<span class="hljs-number">+56</span>];
+fma.rn.f32      %f81, %f80, %f63, %f79;
+ld.shared.f32   %f82, [%r8<span class="hljs-number">+60</span>];
+fma.rn.f32      %f211, %f82, %f66, %f81;
+<span class="hljs-comment">// ... continues like this for inner-loops 3-8 ...</span>
+</code></pre>
+<p>编译器将这两重循环全部展开（unroll）了<button type="button" class="fn-ref" id="fnref-4" data-fn="4">[4]</button><span class="fn-inline" id="fn-inline-4" hidden><strong>[注 4]</strong> 由于循环上界 <code>TM</code> 和 <code>BK</code> 都是编译期已知的模板常量，编译器能够静态完成完全展开。</span>，随后自动消除了对 <code>Bs</code> 元素的重复 SMEM 加载（从第二轮最内层循环起，直接复用第一次循环加载到寄存器 <code>%f45, %f48, ..., %f66</code> 中的值），因此最终生成的 SMEM 访存次数与我们手动优化的 CUDA 代码完全一致。</p>
+<p>进一步将 PTX 编译为底层机器码 SASS 时，部分 SMEM 加载指令还被自动向量化了：<button type="button" class="fn-ref" id="fnref-5" data-fn="5">[5]</button><span class="fn-inline" id="fn-inline-5" hidden><strong>[注 5]</strong> 这已经预示了我们稍后在 Kernel 6 中将要实施的一项核心优化：将 <code>As</code> 转置后再存入共享内存，从而令 2D 分块下另一侧的加载也能被向量化。译注：仔细核对下面 SASS 与上方 PTX 的字节步长可以发现，<code>+0x100</code>（256 字节 = <code>BN * 4</code>）实际对应按列跨行读取的 <code>Bs</code>（<code>[%r9+256]</code>），而 <code>+0x20</code>（32 字节 = <code>BK * 4</code>）对应按行连续读取 4 个 <code>float</code> 的 <code>As</code>（<code>[%r8+0..28]</code>）；原文此处注释将 <code>As</code> 与 <code>Bs</code> 写反了，但结论一致——只要访存地址沿连续 16 字节对齐，ptxas 就能将其合并为 <code>LDS.128</code>。</span></p>
+<pre><code class="hljs language-cpp">LDS     R26, [R35.X4<span class="hljs-number">+0x800</span>] <span class="hljs-comment">// a 32b load from As</span>
+LDS<span class="hljs-number">.128</span> R8,  [R2]           <span class="hljs-comment">// a 128b load from Bs</span>
+LDS<span class="hljs-number">.128</span> R12, [R2<span class="hljs-number">+0x20</span>]
+LDS     R24, [R35.X4<span class="hljs-number">+0x900</span>]
+LDS<span class="hljs-number">.128</span> R20, [R2<span class="hljs-number">+0x60</span>]
+LDS     R36, [R35.X4<span class="hljs-number">+0xb00</span>]
+LDS<span class="hljs-number">.128</span> R16, [R2<span class="hljs-number">+0x40</span>]
+LDS<span class="hljs-number">.128</span> R4,  [R2<span class="hljs-number">+0x80</span>]
+LDS     R38, [R35.X4<span class="hljs-number">+0xd00</span>]
+</code></pre>
+<h2 id="改进空间算术强度arithmetic-intensity">改进空间：算术强度（Arithmetic Intensity）</h2>
+<p>当前的 Kernel 4 仍然面临与 Kernel 3 相同的“等待内存数据导致停顿”问题，只是严重程度有所减轻。因此，我们只需将同样的优化思路再向前推进一步：<strong>让每个线程计算更多的输出结果</strong>。</p>
+<p>这种做法之所以能让内核跑得更快，核心原因在于它提高了<strong>算术强度（Arithmetic Intensity）</strong>。<button type="button" class="fn-ref" id="fnref-6" data-fn="6">[6]</button><span class="fn-inline" id="fn-inline-6" hidden><strong>[注 6]</strong> 算术强度定义为：在 GMEM 与 SMEM 之间每传输 1 字节数据（加载 + 存储！）所执行的浮点运算次数（FLOPs）。</span></p>
+<p>下面我尝试用更直观的图示说明为什么单线程计算更多结果能够拉升算术强度：<button type="button" class="fn-ref" id="fnref-7" data-fn="7">[7]</button><span class="fn-inline" id="fn-inline-7" hidden><strong>[注 7]</strong> 让每个线程计算一块<strong>正方形</strong>区域的结果比计算<strong>一列</strong>结果更高效，因为正方形块可以最大化地复用两个输入矩阵的数据。</span></p>
+<figure class="book-figure"><img src="../assets/images/1d_warp_tiling.png" alt="1D 列状线程分块（每线程计算 4×1 共 4 个结果）的访存复用分析：需要从 A 加载 28 次、从 B 加载 7 次、对 C 读写各 4 次，折合每结果 9.75 次加载与 1 次存储" loading="lazy" /><figcaption>1D 列状线程分块（每线程计算 4×1 共 4 个结果）的访存复用分析：需要从 A 加载 28 次、从 B 加载 7 次、对 C 读写各 4 次，折合每结果 9.75 次加载与 1 次存储</figcaption></figure>
+<figure class="book-figure"><img src="../assets/images/raising_arith_inten.png" alt="单线程 1×1 与 2D 2×2 线程分块的算术强度对比：1×1 需每结果 15 次加载与 1 次存储；2×2 仅需从 A、B 各加载 14 次，折合每结果 8 次加载与 1 次存储，优于同输出量的 4×1 一维列分块" loading="lazy" /><figcaption>单线程 1×1 与 2D 2×2 线程分块的算术强度对比：1×1 需每结果 15 次加载与 1 次存储；2×2 仅需从 A、B 各加载 14 次，折合每结果 8 次加载与 1 次存储，优于同输出量的 4×1 一维列分块</figcaption></figure>
+<p>归根结底，我们所有版本的 SGEMM 内核执行的浮点运算总量（FLOPs）是完全一样的，但通过让单个线程计算更多输出元素，我们能够持续压低对 GMEM（以及 SMEM）的访问次数。只要内核依然处于<strong>访存受限（Memory-Bound）</strong>状态，我们就应当继续提升算术强度。</p>
+<h2 id="完整上游源码srckernels4kernel1dblocktilingcuh">完整上游源码：<code>src/kernels/4_kernel_1D_blocktiling.cuh</code></h2>
+<p>以下为上游仓库 <code>siboehm/SGEMM_CUDA</code> 中 Kernel 4 的完整实现源码（<code>src/kernels/4_kernel_1D_blocktiling.cuh</code>），保留原文件全部内容：</p>
+<pre><code class="hljs language-cpp"><span class="hljs-meta">#<span class="hljs-keyword">pragma</span> once</span>
+
+<span class="hljs-meta">#<span class="hljs-keyword">include</span> <span class="hljs-string">&lt;algorithm&gt;</span></span>
+<span class="hljs-meta">#<span class="hljs-keyword">include</span> <span class="hljs-string">&lt;cassert&gt;</span></span>
+<span class="hljs-meta">#<span class="hljs-keyword">include</span> <span class="hljs-string">&lt;cstdio&gt;</span></span>
+<span class="hljs-meta">#<span class="hljs-keyword">include</span> <span class="hljs-string">&lt;cstdlib&gt;</span></span>
+<span class="hljs-meta">#<span class="hljs-keyword">include</span> <span class="hljs-string">&lt;cublas_v2.h&gt;</span></span>
+<span class="hljs-meta">#<span class="hljs-keyword">include</span> <span class="hljs-string">&lt;cuda_runtime.h&gt;</span></span>
+
+<span class="hljs-meta">#<span class="hljs-keyword">define</span> CEIL_DIV(M, N) (((M) + (N)-1) / (N))</span>
+
+<span class="hljs-keyword">template</span> &lt;<span class="hljs-type">const</span> <span class="hljs-type">int</span> BM, <span class="hljs-type">const</span> <span class="hljs-type">int</span> BN, <span class="hljs-type">const</span> <span class="hljs-type">int</span> BK, <span class="hljs-type">const</span> <span class="hljs-type">int</span> TM&gt;
+<span class="hljs-function">__global__ <span class="hljs-type">void</span> <span class="hljs-title">sgemm1DBlocktiling</span><span class="hljs-params">(<span class="hljs-type">int</span> M, <span class="hljs-type">int</span> N, <span class="hljs-type">int</span> K, <span class="hljs-type">float</span> alpha,
+                                   <span class="hljs-type">const</span> <span class="hljs-type">float</span> *A, <span class="hljs-type">const</span> <span class="hljs-type">float</span> *B, <span class="hljs-type">float</span> beta,
+                                   <span class="hljs-type">float</span> *C)</span> </span>{
+  <span class="hljs-comment">// If we flip x and y here we get ~30% less performance for large matrices.</span>
+  <span class="hljs-comment">// The current, 30% faster configuration ensures that blocks with sequential</span>
+  <span class="hljs-comment">// blockIDs access columns of B sequentially, while sharing the same row of A.</span>
+  <span class="hljs-comment">// The slower configuration would share columns of A, but access into B would</span>
+  <span class="hljs-comment">// be non-sequential. So the faster configuration has better spatial locality</span>
+  <span class="hljs-comment">// and hence a greater L2 hit rate.</span>
+  <span class="hljs-type">const</span> uint cRow = blockIdx.y;
+  <span class="hljs-type">const</span> uint cCol = blockIdx.x;
+
+  <span class="hljs-comment">// each warp will calculate 32*TM elements, with 32 being the columnar dim.</span>
+  <span class="hljs-type">const</span> <span class="hljs-type">int</span> threadCol = threadIdx.x % BN;
+  <span class="hljs-type">const</span> <span class="hljs-type">int</span> threadRow = threadIdx.x / BN;
+
+  <span class="hljs-comment">// allocate space for the current blocktile in SMEM</span>
+  __shared__ <span class="hljs-type">float</span> As[BM * BK];
+  __shared__ <span class="hljs-type">float</span> Bs[BK * BN];
+
+  <span class="hljs-comment">// Move blocktile to beginning of A&#x27;s row and B&#x27;s column</span>
+  A += cRow * BM * K;
+  B += cCol * BN;
+  C += cRow * BM * N + cCol * BN;
+
+  <span class="hljs-comment">// todo: adjust this to each thread to load multiple entries and</span>
+  <span class="hljs-comment">// better exploit the cache sizes</span>
+  <span class="hljs-built_in">assert</span>(BM * BK == blockDim.x);
+  <span class="hljs-built_in">assert</span>(BN * BK == blockDim.x);
+  <span class="hljs-type">const</span> uint innerColA = threadIdx.x % BK; <span class="hljs-comment">// warp-level GMEM coalescing</span>
+  <span class="hljs-type">const</span> uint innerRowA = threadIdx.x / BK;
+  <span class="hljs-type">const</span> uint innerColB = threadIdx.x % BN; <span class="hljs-comment">// warp-level GMEM coalescing</span>
+  <span class="hljs-type">const</span> uint innerRowB = threadIdx.x / BN;
+
+  <span class="hljs-comment">// allocate thread-local cache for results in registerfile</span>
+  <span class="hljs-type">float</span> threadResults[TM] = {<span class="hljs-number">0.0</span>};
+
+  <span class="hljs-comment">// outer loop over block tiles</span>
+  <span class="hljs-keyword">for</span> (uint bkIdx = <span class="hljs-number">0</span>; bkIdx &lt; K; bkIdx += BK) {
+    <span class="hljs-comment">// populate the SMEM caches</span>
+    As[innerRowA * BK + innerColA] = A[innerRowA * K + innerColA];
+    Bs[innerRowB * BN + innerColB] = B[innerRowB * N + innerColB];
+    __syncthreads();
+
+    <span class="hljs-comment">// advance blocktile</span>
+    A += BK;
+    B += BK * N;
+
+    <span class="hljs-comment">// calculate per-thread results</span>
+    <span class="hljs-keyword">for</span> (uint dotIdx = <span class="hljs-number">0</span>; dotIdx &lt; BK; ++dotIdx) {
+      <span class="hljs-comment">// we make the dotproduct loop the outside loop, which facilitates</span>
+      <span class="hljs-comment">// reuse of the Bs entry, which we can cache in a tmp var.</span>
+      <span class="hljs-type">float</span> tmpB = Bs[dotIdx * BN + threadCol];
+      <span class="hljs-keyword">for</span> (uint resIdx = <span class="hljs-number">0</span>; resIdx &lt; TM; ++resIdx) {
+        threadResults[resIdx] +=
+            As[(threadRow * TM + resIdx) * BK + dotIdx] * tmpB;
+      }
+    }
+    __syncthreads();
+  }
+
+  <span class="hljs-comment">// write out the results</span>
+  <span class="hljs-keyword">for</span> (uint resIdx = <span class="hljs-number">0</span>; resIdx &lt; TM; ++resIdx) {
+    C[(threadRow * TM + resIdx) * N + threadCol] =
+        alpha * threadResults[resIdx] +
+        beta * C[(threadRow * TM + resIdx) * N + threadCol];
+  }
+}
+</code></pre>
+<h3 id="主机端启动配置与源码逐段精注">主机端启动配置与源码逐段精注</h3>
+<p>在 <code>src/runner.cu</code> 中，<code>runSgemm1DBlocktiling</code> 以如下模板与网格参数启动 Kernel 4：</p>
+<pre><code class="hljs language-cpp"><span class="hljs-function"><span class="hljs-type">void</span> <span class="hljs-title">runSgemm1DBlocktiling</span><span class="hljs-params">(<span class="hljs-type">int</span> M, <span class="hljs-type">int</span> N, <span class="hljs-type">int</span> K, <span class="hljs-type">float</span> alpha, <span class="hljs-type">float</span> *A, <span class="hljs-type">float</span> *B,
+                           <span class="hljs-type">float</span> beta, <span class="hljs-type">float</span> *C)</span> </span>{
+  <span class="hljs-type">const</span> uint BM = <span class="hljs-number">64</span>;
+  <span class="hljs-type">const</span> uint BN = <span class="hljs-number">64</span>;
+  <span class="hljs-type">const</span> uint BK = <span class="hljs-number">8</span>;
+  <span class="hljs-type">const</span> uint TM = <span class="hljs-number">8</span>;
+  <span class="hljs-function">dim3 <span class="hljs-title">gridDim</span><span class="hljs-params">(CEIL_DIV(N, BN), CEIL_DIV(M, BM))</span></span>;
+  <span class="hljs-function">dim3 <span class="hljs-title">blockDim</span><span class="hljs-params">((BM * BN) / TM)</span></span>; <span class="hljs-comment">// (64 * 64) / 8 = 512 线程/Block</span>
+  sgemm1DBlocktiling&lt;BM, BN, BK, TM&gt;
+      &lt;&lt;&lt;gridDim, blockDim&gt;&gt;&gt;(M, N, K, alpha, A, B, beta, C);
+}
+</code></pre>
+<p>结合上述启动配置，逐段拆解源码中的关键设计细节：</p>
+<ol>
+<li><strong>Grid 维度映射与 L2 缓存局部性（第 18–20 行）</strong>：
+<ul>
+<li><code>cRow = blockIdx.y</code>、<code>cCol = blockIdx.x</code>，配合主机端 <code>gridDim(CEIL_DIV(N, BN), CEIL_DIV(M, BM))</code>。</li>
+<li>CUDA 硬件调度器按 <code>blockIdx.x</code> 优先顺序派发线程块，因此并发驻留的相邻线程块共享同一行带 <code>cRow</code>（复用同一块 <code>A</code> 的 L2 缓存行），同时沿 <code>B</code> 的行主序方向顺序扫过相邻的 <code>BN</code> 列。作者在注释中记录：如果将 <code>x</code> 和 <code>y</code> 翻转，在大矩阵上会损失约 <strong>30%</strong> 的性能。</li>
+</ul>
+</li>
+<li><strong>一维线程块到二维输出与共享内存的双重映射（第 23–43 行）</strong>：
+<ul>
+<li><strong>计算视图（Output 映射）</strong>：每个 Block 负责 $64 \times 64 = 4096$ 个 $C$ 元素，由于每线程计算 $T_M = 8$ 个纵向元素，只需 $4096 / 8 = 512$ 个线程（16 个 Warp）。<code>threadCol = threadIdx.x % 64</code>、<code>threadRow = threadIdx.x / 64</code>（取值 $0 \dots 7$），使得每个 Warp 的 32 个线程横向排布，共同计算 $C$ 中一块 $8 \times 32$ 的二维子块（Warptile）。</li>
+<li><strong>搬运视图（GMEM $\to$ SMEM 映射）</strong>：由于 <code>BM * BK = 64 * 8 = 512 == blockDim.x</code> 且 <code>BK * BN = 8 * 64 = 512 == blockDim.x</code>，两个 <code>assert</code> 保证了每个线程在每轮外层迭代中<strong>恰好搬运 1 个 <code>As</code> 元素和 1 个 <code>Bs</code> 元素</strong>，无需额外编写搬运循环。<code>innerColA = threadIdx.x % BK</code> 与 <code>innerColB = threadIdx.x % BN</code> 保证了 Warp 内连续线程在 <code>A</code>、<code>B</code> 上均沿行主序最内维访问，实现合并访存。</li>
+</ul>
+</li>
+<li><strong>寄存器累加数组与双层同步（第 46–69 行）</strong>：
+<ul>
+<li><code>float threadResults[TM] = {0.0}</code> 驻留在每线程私有的寄存器文件中（仅占用 8 个 32-bit 寄存器，因为索引 <code>resIdx</code> 在编译期静态展开，数组不会溢出到 Local Memory）。</li>
+<li>外层 <code>bkIdx</code> 循环内存在两次 <code>__syncthreads()</code>：第一次确保所有线程完成 <code>As</code>/<code>Bs</code> 填充后才开始乘加计算；第二次确保所有线程读完本轮 SMEM 数据后，下一轮外层迭代才覆写 <code>As</code>/<code>Bs</code>（防止 WAR 数据竞争）。</li>
+</ul>
+</li>
+<li><strong>合并写回结果矩阵 $C$（第 72–76 行）</strong>：
+<ul>
+<li>写回阶段循环 <code>resIdx = 0..7</code>，同一 Warp 的 32 个线程具有相同的 <code>threadRow</code> 与连续的 <code>threadCol</code>（步长为 1 个 <code>float</code>），因此每次读写 <code>C[(threadRow * TM + resIdx) * N + threadCol]</code> 均精确对齐到一个 128-byte 缓存行，实现 100% 合并写回。</li>
+</ul>
+</li>
+</ol>
+</article>
+      <section class="endnotes-section" id="footnotes"><h2>本节注释</h2><ol><li id="fn-1">原文此处提供了 <a href="https://godbolt.org/" target="_blank" rel="noopener">Godbolt Compiler Explorer 链接</a>，用于在线对比该内层循环编译出的 PTX 与 SASS 汇编指令。 <a class="fn-back" href="#fnref-1">↩ 返回正文</a></li><li id="fn-2">译注：在作者最终统一复测并汇总于仓库 README 与文章开头的基准测试表（RTX A6000，4096×4096×4096）中，Kernel 3 为 2,980.3 GFLOP/s（12.8% cuBLAS），Kernel 4 为 8,474.7 GFLOP/s（36.5% cuBLAS），实际相对加速比达到约 2.84 倍。 <a class="fn-back" href="#fnref-2">↩ 返回正文</a></li><li id="fn-3">注意：与上一个内核（Kernel 3）的 Profiler 停顿图相比，本图的横坐标量程已经大幅缩小（横轴最大值已降至 8.0 周期）。 <a class="fn-back" href="#fnref-3">↩ 返回正文</a></li><li id="fn-4">由于循环上界 <code>TM</code> 和 <code>BK</code> 都是编译期已知的模板常量，编译器能够静态完成完全展开。 <a class="fn-back" href="#fnref-4">↩ 返回正文</a></li><li id="fn-5">这已经预示了我们稍后在 Kernel 6 中将要实施的一项核心优化：将 <code>As</code> 转置后再存入共享内存，从而令 2D 分块下另一侧的加载也能被向量化。译注：仔细核对下面 SASS 与上方 PTX 的字节步长可以发现，<code>+0x100</code>（256 字节 = <code>BN * 4</code>）实际对应按列跨行读取的 <code>Bs</code>（<code>[%r9+256]</code>），而 <code>+0x20</code>（32 字节 = <code>BK * 4</code>）对应按行连续读取 4 个 <code>float</code> 的 <code>As</code>（<code>[%r8+0..28]</code>）；原文此处注释将 <code>As</code> 与 <code>Bs</code> 写反了，但结论一致——只要访存地址沿连续 16 字节对齐，ptxas 就能将其合并为 <code>LDS.128</code>。 <a class="fn-back" href="#fnref-5">↩ 返回正文</a></li><li id="fn-6">算术强度定义为：在 GMEM 与 SMEM 之间每传输 1 字节数据（加载 + 存储！）所执行的浮点运算次数（FLOPs）。 <a class="fn-back" href="#fnref-6">↩ 返回正文</a></li><li id="fn-7">让每个线程计算一块<strong>正方形</strong>区域的结果比计算<strong>一列</strong>结果更高效，因为正方形块可以最大化地复用两个输入矩阵的数据。 <a class="fn-back" href="#fnref-7">↩ 返回正文</a></li></ol></section>
+      <nav class="chapter-pager" aria-label="章节导航">
+        <a class="pager-card prev" href="../k3-smem-blocking/"><span class="pager-dir">← 上一章 (Part 3)</span><span class="pager-title">K3：共享内存分块缓存</span></a>
+        <a class="pager-card next" href="../k5-2d-blocktiling/"><span class="pager-dir">下一章 (Part 5) →</span><span class="pager-title">K5：2D Blocktiling</span></a>
+      </nav>
+    </main>
+    <aside class="toc-sidebar" aria-label="本页目录"><div class="toc-title">本页目录</div><ul class="toc-list"><li class="toc-h2"><a href="#kernel-4使用-1d-blocktiling-让单线程计算多个结果">Kernel 4：使用 1D Blocktiling 让单线程计算多个结果</a></li><li class="toc-h2"><a href="#编译器优化旁注sidenote-on-compiler-optimizations">编译器优化旁注（Sidenote on Compiler Optimizations）</a></li><li class="toc-h2"><a href="#改进空间算术强度arithmetic-intensity">改进空间：算术强度（Arithmetic Intensity）</a></li><li class="toc-h2"><a href="#完整上游源码srckernels4kernel1dblocktilingcuh">完整上游源码：src/kernels/4_kernel_1D_blocktiling.cuh</a></li><li class="toc-h3"><a href="#主机端启动配置与源码逐段精注">主机端启动配置与源码逐段精注</a></li></ul></aside>
+  </div>
+  <div class="lightbox" id="imgLightbox" hidden><img id="lightboxImg" src="" alt="" /></div>
+  <script src="../assets/app.js"></script>
+  
+</body>
+</html>
